@@ -51,7 +51,7 @@ from iec_data import (
         (BitStringData(b"\xc0", 6), "840206c0"),
         (OctetStringData(b"\x13\xd5\xc0\x07"), "890413d5c007"),
         (VisibleStringData("LD0"), "8a034c4430"),
-        (MmsStringData("é"), "8f02c3a9"),
+        (MmsStringData("é"), "9002c3a9"),
     ],
 )
 def test_encode_primitive(value: object, encoded: str) -> None:
