@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -169,6 +170,34 @@ def test_timestamp_data_in_all_data_is_refreshed(service: goose_service.GooseSer
     stream.all_data = [TimestampData(T0)]
     refreshed = stream.to_pdu().all_data[0]
     assert isinstance(refreshed, TimestampData) and refreshed.value > T0
+
+
+def test_each_restart_has_its_own_st_num(service: goose_service.GooseService) -> None:
+    stream = service.add_stream(dict(STREAM_CONFIG))
+    seen = [stream.st_num]
+    for _ in range(3):
+        seen.append(goose_service.GooseService().get_stream(stream.id).st_num)
+    assert seen == [1, 2, 3, 4]
+
+
+def test_restart_keeps_an_entry_it_cannot_read(service: goose_service.GooseService, tmp_path: Path) -> None:
+    stream = service.add_stream(dict(STREAM_CONFIG))
+    path = tmp_path / "streams.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved["streams"].append({"id": "no other field"})
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    assert [s.id for s in goose_service.GooseService().list_streams()] == [stream.id]
+    assert json.loads(path.read_text(encoding="utf-8")) == saved
+
+
+@pytest.mark.parametrize("name", ["streams.json", "recents.json"])
+def test_restart_keeps_a_file_it_cannot_read(
+    service: goose_service.GooseService, tmp_path: Path, name: str
+) -> None:
+    service.add_stream(dict(STREAM_CONFIG))
+    (tmp_path / name).write_text("{", encoding="utf-8")
+    goose_service.GooseService()
+    assert (tmp_path / name).read_text(encoding="utf-8") == "{"
 
 
 def test_modify_stream_bumps_st_num(service: goose_service.GooseService) -> None:

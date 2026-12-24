@@ -109,7 +109,9 @@ The codec is `open61850.goose`. `service.py` keeps streams in memory, one sender
 every 10 ms, retransmission interval 10 ms doubling to 2000 ms, `sendp` per
 frame. PDUs are built and sqNum advanced under the stream lock, then sent
 outside it. Any PATCH of a stream is a state change (`GooseStream.new_state`), and so is reloading a stream at startup or restarting it from the recents:
-stNum + 1, sqNum 0, `changed_at` = now, fast retransmission again. `t` and
+stNum + 1, sqNum 0, `changed_at` = now, fast retransmission again. The new
+stNum is saved at once, also at startup (unless a saved file or entry could
+not be read: saving would erase it). `t` and
 the timestamps inside `allData` are `changed_at`, so retransmissions differ
 only by sqNum.
 

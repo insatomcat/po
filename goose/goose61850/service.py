@@ -367,21 +367,28 @@ class GooseService:
             log.error(f"[GOOSE] Cannot save the state: {e}")
 
     def _load_state(self) -> None:
-        """Reload the streams from streams.json and recents.json."""
+        """Reload the streams from streams.json and recents.json.
+
+        Each reloaded stream is a new state, saved at once: the next restart
+        counts from its stNum.
+        """
         streams_data: List[Any] = []
         recent_data: List[Any] = []
+        complete = True  # everything on disk was read
         if self._streams_path.exists():
             try:
                 raw = json.loads(self._streams_path.read_text(encoding="utf-8"))
                 streams_data = raw.get("streams") or []
             except (OSError, json.JSONDecodeError, AttributeError) as e:
                 log.warning(f"[GOOSE] Cannot load {self._streams_path}: {e}")
+                complete = False
         if self._recents_path.exists():
             try:
                 raw = json.loads(self._recents_path.read_text(encoding="utf-8"))
                 recent_data = raw.get("recents") or raw.get("recent") or []
             except (OSError, json.JSONDecodeError, AttributeError) as e:
                 log.warning(f"[GOOSE] Cannot load {self._recents_path}: {e}")
+                complete = False
         now = time.monotonic()
 
         with self._streams_lock:
@@ -416,6 +423,7 @@ class GooseService:
                     self._streams[s.id] = s
                 except (KeyError, TypeError, ValueError) as e:
                     log.warning(f"[GOOSE] Stream entry skipped (invalid data): {e}")
+                    complete = False
                     continue
 
             # Reload the recent streams as they are (converted only when one
@@ -430,6 +438,10 @@ class GooseService:
             if not self._recent and self._streams:
                 for s in list(self._streams.values())[:10]:
                     self._recent.append(_stream_to_dict(s))
+
+        # Saving would erase from the files what could not be read.
+        if complete and self._streams:
+            self._save_state()
 
     def _sender_loop(self) -> None:
         while not self._stop.wait(0.01):
