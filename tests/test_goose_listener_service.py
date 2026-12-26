@@ -145,6 +145,36 @@ def test_a_relay_silent_from_the_start_is_reported(manager: gls.GooseListenerMan
     assert problems[0]["trip_prev_ts"] is None
 
 
+def test_a_trip_that_is_the_first_frame_of_a_stream_is_not_missing(
+    manager: gls.GooseListenerManager, clock: SimpleNamespace
+) -> None:
+    # Nothing before it to compare with: this frame cannot tell a trip, nor that one is missing.
+    clock.value = T0 + 3.2
+    _start(manager)
+    manager._on_frame(_frame(T0 + 4.022, 7, True))
+    clock.value = T0 + 7.9
+    assert _problems(manager) == []
+    manager._on_frame(_frame(T0 + 4.3, 8, False))
+    manager._on_frame(_frame(T0 + 8.022, 9, True))
+    clock.value = T0 + 20.0
+    assert [p["ts_expected"] for p in _problems(manager)] == [T0 + 16, T0 + 12]
+
+
+def test_a_relay_that_sends_no_trip_is_reported_from_its_first_frame(
+    manager: gls.GooseListenerManager, clock: SimpleNamespace
+) -> None:
+    clock.value = T0 + 3.2
+    _start(manager)
+    manager._on_frame(_frame(T0 + 4.5, 7, False, sq_num=9))
+    clock.value = T0 + 9.5
+    problem, = _problems(manager)
+    assert problem["ts_expected"] == T0 + 8 and "No trip since the start" in problem["message"]
+    manager.reset_session()
+    manager._on_frame(_frame(T0 + 10, 7, False, sq_num=12))
+    clock.value = T0 + 15.0
+    assert [p["ts_expected"] for p in _problems(manager)] == [T0 + 12]
+
+
 def test_missing_trips_are_reported_without_a_page_open(
     manager: gls.GooseListenerManager, clock: SimpleNamespace
 ) -> None:

@@ -305,17 +305,18 @@ def _faults_between(timing: TargetTiming, t_prev: float, t_next: float) -> List[
 
 
 def _overdue_faults(
-    timing: TargetTiming, t_last: Optional[float], watch_since: float, now: float
+    timing: TargetTiming, t_known: Optional[float], watch_since: float, now: float
 ) -> List[float]:
     """Starts of the faults still without a trip, the latest OVERDUE_MAX.
 
-    Since the fault the last trip answers or, without any trip, since the beginning of the watch.
+    Since the fault that ``t_known`` answers, the last trip or else the first frame of the stream.
+    Without any frame, since the beginning of the watch.
     """
     if timing.cycle_s is None:
         return []
     cycle_s = max(1.0, float(timing.cycle_s))
-    if t_last is not None:
-        first = fault_t_ref(t_last, cycle_s, timing.phase_s) + cycle_s
+    if t_known is not None:
+        first = fault_t_ref(t_known, cycle_s, timing.phase_s) + cycle_s
     else:
         first = last_fault_before(watch_since, cycle_s, timing.phase_s) + cycle_s
     count = int((now - _missing_grace_s(cycle_s) - first) // cycle_s) + 1
@@ -828,6 +829,7 @@ class GooseListenerManager:
     _problem_identity_keys: Set[Tuple[Any, ...]] = field(default_factory=set, repr=False)
     _last_trip_ts: Dict[Key, float] = field(default_factory=dict, repr=False)
     _watch_since: float = field(default=0.0, repr=False)  # start of the analysis, or its last reset
+    _first_frame_ts: Dict[Key, float] = field(default_factory=dict, repr=False)  # first frame of each stream since then
     _overdue_until: Dict[Key, float] = field(default_factory=dict, repr=False)  # last missing trip reported
     _next_overdue_check: float = field(default=0.0, repr=False)
     _ring_dump_records: List[Dict[str, Any]] = field(default_factory=list, repr=False)
@@ -982,6 +984,7 @@ class GooseListenerManager:
             if target is None:
                 return
 
+            self._first_frame_ts.setdefault(key, ts_goose)
             prev_st = self._last_st_num.get(key)
             prev_raw = self._last_all_data.get(key)
             prev_data_copy = list(prev_raw) if prev_raw is not None else None
@@ -1317,6 +1320,7 @@ class GooseListenerManager:
             self._hist_trip_buckets.clear()
             self._clear_problems_locked()
             self._last_trip_ts.clear()
+            self._first_frame_ts.clear()
             self._overdue_until.clear()
             self._events_rev = 0
             self._targets_frozen = frozenset(self._targets.keys())
@@ -1353,6 +1357,7 @@ class GooseListenerManager:
             self._hist_trip_buckets.clear()
             self._clear_problems_locked()
             self._last_trip_ts.clear()
+            self._first_frame_ts.clear()
             self._overdue_until.clear()
             self._watch_since = time.time()
             self._events_rev += 1
@@ -1623,7 +1628,9 @@ class GooseListenerManager:
                 timing = resolve_target_timing(target, [])
                 t_last = self._last_trip_ts.get(key)
                 reported = self._overdue_until.get(key, 0.0)
-                slots = [t for t in _overdue_faults(timing, t_last, self._watch_since, now) if t > reported + 0.001]
+                # The first frame of a stream may be a trip, which nothing before it lets us see: count from it.
+                t_known = self._first_frame_ts.get(key) if t_last is None else t_last
+                slots = [t for t in _overdue_faults(timing, t_known, self._watch_since, now) if t > reported + 0.001]
                 if not slots:
                     continue
                 since = self._watch_since if t_last is None else t_last
