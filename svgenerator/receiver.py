@@ -163,11 +163,9 @@ def _receiver_loop(interface: Optional[str], udp_port: Optional[int]) -> None:
             socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_61850_SV)
         )
         sock.bind((interface, 0))
-        source_desc = f"raw-eth:{interface}"
     elif udp_port:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("0.0.0.0", udp_port))
-        source_desc = f"udp:{udp_port}"
     else:
         # Nothing configured: no receive loop.
         return

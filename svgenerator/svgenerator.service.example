@@ -9,14 +9,16 @@ After=network.target
 Type=simple
 User=root
 Group=root
-WorkingDirectory=/root/svgenerator
+WorkingDirectory=/root/po/svgenerator
 
 ExecStart=/usr/bin/env uvicorn sv_service:app --host 0.0.0.0 --port 7051
 
+# The SV flows go on when this service stops or restarts
+KillMode=process
 Restart=always
 RestartSec=2
 
-# Lets rt_sender use real-time scheduling
+# Lets the senders use real-time scheduling
 AmbientCapabilities=CAP_SYS_NICE
 LimitRTPRIO=95
 LimitMEMLOCK=infinity

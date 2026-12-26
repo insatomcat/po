@@ -2,7 +2,7 @@
 # Copyright 2026 Florent Carli
 # SPDX-License-Identifier: Apache-2.0
 
-import sys,struct,os
+import os, sys
 import threading,queue
 from datetime import datetime
 

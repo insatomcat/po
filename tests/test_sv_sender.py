@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 
 import pytest
@@ -58,4 +59,4 @@ def test_start_flow_process_launches_and_writes_the_pidfile(monkeypatch: pytest.
     sv_service.start_flow_process(_flow())
     assert launched[0][:6] == ["/usr/bin/seapath-run", "sv-sender-f1", "exclusive_logical", "FIFO", "80", "--"]
     assert launched[0][6:9] == [sys.executable, "-m", "open61850.sv_publisher"]
-    assert (tmp_path / "f1.pid").read_text() == "4242"  # type: ignore[operator]
+    assert json.loads((tmp_path / "f1.pid").read_text())["pid"] == 4242  # type: ignore[operator]

@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
-
-import requests
-
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
 
 DEFAULT_BASE_URL = "http://127.0.0.1:7050"
 
@@ -17,21 +19,30 @@ def _int_auto_base(value: str) -> int:
     return int(value, 0)
 
 
-def _sv_api_path(base_url: str, path: str) -> str:
-    """Add the /api/sv prefix for the unified service (port 7050)."""
-    u = base_url.rstrip("/")
-    if "/7050" in u or u.endswith(":7050"):
-        return f"/api/sv{path}"
-    return path
+def _request(args: argparse.Namespace, method: str, path: str, payload: dict | None = None) -> Any:
+    """Call the API: /api/sv of the unified service, or /api of the standalone one (port 7051)."""
+    base = args.base_url.rstrip("/")
+    prefix = "/api" if args.standalone or urlsplit(base).port == 7051 else "/api/sv"
+    req = Request(f"{base}{prefix}{path}", method=method)
+    if payload is not None:
+        req.data = json.dumps(payload).encode("utf-8")
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urlopen(req, timeout=20.0) as resp:  # stopping a sender takes up to 5 s
+            return json.load(resp)
+    except HTTPError as exc:
+        text = exc.read().decode("utf-8", "replace")
+        try:
+            text = json.loads(text)["detail"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        sys.exit(f"Error: {exc.code} {text}")
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Error: {exc}")
 
 
 def cmd_list(args: argparse.Namespace) -> None:
-    p = _sv_api_path(args.base_url, "/flows")
-    resp = requests.get(f"{args.base_url.rstrip('/')}{p}", timeout=5.0)
-    if resp.status_code >= 400:
-        print(f"Error: {resp.status_code} {resp.text}", file=sys.stderr)
-        sys.exit(1)
-    flows = resp.json()
+    flows = _request(args, "GET", "/flows")
     if not flows:
         print("No flows.")
         return
@@ -133,12 +144,7 @@ def cmd_create(args: argparse.Namespace) -> None:
         payload["seapath_isolation"] = args.rt_isolation
     if args.rt_scheduler is not None:
         payload["seapath_scheduler"] = args.rt_scheduler
-    p = _sv_api_path(args.base_url, "/flows")
-    resp = requests.post(f"{args.base_url.rstrip('/')}{p}", json=payload, timeout=5.0)
-    if resp.status_code >= 400:
-        print(f"Error: {resp.status_code} {resp.text}", file=sys.stderr)
-        sys.exit(1)
-    f = resp.json()
+    f = _request(args, "POST", "/flows", payload)
     print(
         f"Created flow {f['name']} on {f['interface']} "
         f"{f['src_mac']} -> {f['dst_mac']} svid={f['svid']}"
@@ -190,12 +196,7 @@ def cmd_update(args: argparse.Namespace) -> None:
         payload["seapath_isolation"] = args.rt_isolation
     if args.rt_scheduler is not None:
         payload["seapath_scheduler"] = args.rt_scheduler
-    p = _sv_api_path(args.base_url, f"/flows/{args.name}")
-    resp = requests.put(f"{args.base_url.rstrip('/')}{p}", json=payload, timeout=5.0)
-    if resp.status_code >= 400:
-        print(f"Error: {resp.status_code} {resp.text}", file=sys.stderr)
-        sys.exit(1)
-    f = resp.json()
+    f = _request(args, "PUT", f"/flows/{quote(args.name, safe='')}", payload)
     print(
         f"Updated flow {f['name']} on {f['interface']} "
         f"{f['src_mac']} -> {f['dst_mac']} svid={f['svid']}"
@@ -203,20 +204,12 @@ def cmd_update(args: argparse.Namespace) -> None:
 
 
 def cmd_delete(args: argparse.Namespace) -> None:
-    p = _sv_api_path(args.base_url, f"/flows/{args.name}")
-    resp = requests.delete(f"{args.base_url.rstrip('/')}{p}", timeout=5.0)
-    if resp.status_code >= 400:
-        print(f"Error: {resp.status_code} {resp.text}", file=sys.stderr)
-        sys.exit(1)
+    _request(args, "DELETE", f"/flows/{quote(args.name, safe='')}")
     print(f"Deleted flow {args.name}")
 
 
 def cmd_clear(args: argparse.Namespace) -> None:
-    p = _sv_api_path(args.base_url, "/flows")
-    resp = requests.delete(f"{args.base_url.rstrip('/')}{p}", timeout=5.0)
-    if resp.status_code >= 400:
-        print(f"Error: {resp.status_code} {resp.text}", file=sys.stderr)
-        sys.exit(1)
+    _request(args, "DELETE", "/flows")
     print("Deleted all flows")
 
 
@@ -228,7 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--base-url",
         default=DEFAULT_BASE_URL,
-        help=f"Base URL (unified: 7050, standalone SV: 7051)",
+        help="Base URL (unified: 7050, standalone SV: 7051)",
+    )
+    parser.add_argument(
+        "--standalone", action="store_true", help="The URL is the standalone service on another port than 7051"
     )
 
     sub = parser.add_subparsers(dest="cmd", required=True)

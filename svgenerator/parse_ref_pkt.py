@@ -88,10 +88,8 @@ def main():
 
         asdu_end = off + asdu_len
         while off < asdu_end:
-            start = off
             t, L, off = read_ber_tag_len(REF, off)
             val = REF[off : off + L]
-            val_hex = val.hex() if L <= 8 else val[:4].hex() + "..." + val[-4:].hex()
             off += L
             if t == 0x80:
                 s = val.decode("utf-8")
