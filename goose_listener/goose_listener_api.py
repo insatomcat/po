@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import json
+import math
 from http import HTTPStatus
 from typing import Any, Optional, Union
+from urllib.parse import unquote
 
 GooseListenerResponse = Union[
     tuple[int, Any],
@@ -34,17 +36,37 @@ def handle_goose_listener(path: str, method: str, body: bytes | None) -> GooseLi
     data: dict = {}
     if body and method in ("POST", "PUT", "PATCH"):
         try:
-            raw = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
-            data = raw if isinstance(raw, dict) else {}
-        except json.JSONDecodeError:
+            data = json.loads(body)
+        except ValueError:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid JSON"}
+        if not isinstance(data, dict):
+            return HTTPStatus.BAD_REQUEST, {"error": "a JSON object is expected"}
+    try:
+        return _route(mgr, path, method, data)
+    except ValueError as exc:
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
+
+def _number(data: dict, name: str) -> Optional[float]:
+    value = data.get(name)
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = math.nan
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a number")
+    return number
+
+
+def _route(mgr: Any, path: str, method: str, data: dict) -> GooseListenerResponse:
     if path == "/status" and method == "GET":
         return HTTPStatus.OK, mgr.status()
 
     if path == "/scan" and method == "POST":
-        duration_s = float(data.get("duration_s", 5))
-        err = mgr.start_scan(duration_s=duration_s)
+        duration_s = _number(data, "duration_s")
+        err = mgr.start_scan(duration_s=5.0 if duration_s is None else duration_s)
         if err:
             return HTTPStatus.CONFLICT, {"error": err}
         return HTTPStatus.OK, mgr.scan_status()
@@ -81,12 +103,7 @@ def handle_goose_listener(path: str, method: str, body: bytes | None) -> GooseLi
         return HTTPStatus.OK, mgr.analysis_status()
 
     if path == "/analysis/problems" and method == "POST":
-        cycle_s = data.get("cycle_s")
-        threshold_ms = data.get("threshold_ms")
-        err = mgr.set_problem_config(
-            cycle_s=float(cycle_s) if cycle_s is not None else None,
-            threshold_ms=float(threshold_ms) if threshold_ms is not None else None,
-        )
+        err = mgr.set_problem_config(cycle_s=_number(data, "cycle_s"), threshold_ms=_number(data, "threshold_ms"))
         if err:
             return HTTPStatus.BAD_REQUEST, {"error": err}
         return HTTPStatus.OK, mgr.analysis_status()
@@ -121,11 +138,10 @@ def handle_goose_listener(path: str, method: str, body: bytes | None) -> GooseLi
         return HTTPStatus.OK, mgr.list_ring_dumps()
 
     if method == "GET" and path.startswith("/analysis/dumps/") and path.endswith("/pcap"):
-        dump_id = path[len("/analysis/dumps/") : -len("/pcap")]
-        data = mgr.read_ring_dump_bytes(dump_id)
-        if data is None:
-            return HTTPStatus.NOT_FOUND, {"error": "Dump introuvable"}
-        return HTTPStatus.OK, data, "application/vnd.tcpdump.pcap"
+        pcap = mgr.read_ring_dump_bytes(unquote(path[len("/analysis/dumps/") : -len("/pcap")]))
+        if pcap is None:
+            return HTTPStatus.NOT_FOUND, {"error": "dump not found"}
+        return HTTPStatus.OK, pcap, "application/vnd.tcpdump.pcap"
 
     return HTTPStatus.NOT_FOUND, {"error": "unknown route"}
 

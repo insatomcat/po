@@ -104,7 +104,7 @@ def build_pcap_comment(problem: Dict[str, Any], packets: List[Packet]) -> str:
     if ts_prob is None:
         ts_prob = problem.get("ts_expected")
     lines = [
-        "PO GOOSE Listener — ring buffer 4 s",
+        "PO GOOSE Listener - last 4 s of GOOSE traffic",
         f"Problem: {kind}" + (f" ({go_id})" if go_id else ""),
     ]
     prob_s = format_ts_local(ts_prob)
@@ -216,7 +216,7 @@ def write_dump_meta(
             "newest_local": format_ts_local(packets[-1][0]) if packets else None,
         },
         "wireshark_hint": (
-            "Colonne Time : View > Time Display Format > "
+            "Time column: View > Time Display Format > "
             "Date and Time of Day (absolute kernel timestamps)."
         ),
     }

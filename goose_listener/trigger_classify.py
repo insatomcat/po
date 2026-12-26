@@ -22,7 +22,7 @@ FlatValue = Tuple[str, Any]  # (type, value)
 def _flatten_iec_data(items: List[IECData], prefix: str = "") -> Dict[str, FlatValue]:
     out: Dict[str, FlatValue] = {}
     for i, item in enumerate(items):
-        path = f"{prefix}{i}" if not prefix else f"{prefix}{i}"
+        path = f"{prefix}{i}"
         if isinstance(item, BoolData):
             out[path] = ("bool", item.value)
         elif isinstance(item, (IntData, UIntData)):
@@ -74,7 +74,7 @@ def _int_transition(
 
 def classify_trigger(
     prev_all_data: Optional[List[IECData]],
-    curr_all_data: List[IECData],
+    curr_all_data: Optional[List[IECData]],
 ) -> Tuple[str, str, str]:
     """
     Return (kind, label, detail).
@@ -84,7 +84,7 @@ def classify_trigger(
         return "initial", "First", "no previous snapshot"
 
     prev_flat = _flatten_iec_data(prev_all_data)
-    curr_flat = _flatten_iec_data(curr_all_data)
+    curr_flat = _flatten_iec_data(curr_all_data or [])
     paths = sorted(set(prev_flat) | set(curr_flat))
 
     rises: List[str] = []
@@ -94,7 +94,7 @@ def classify_trigger(
     for path in paths:
         pv = prev_flat.get(path)
         cv = curr_flat.get(path)
-        if pv == cv:
+        if cv is None or pv == cv:  # a value that is no longer sent tells nothing
             continue
         tr = _bool_transition(pv, cv)
         if tr == "rise":

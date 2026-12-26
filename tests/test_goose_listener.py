@@ -21,8 +21,8 @@ from goose_listener_service import (
     compute_delta_net_ms,
     extract_dep_token,
     fault_phase_s,
+    fault_t_ref,
     is_trigger_event,
-    nearest_fault_t_ref,
 )
 from goose_ring_pcap import GooseRingBuffer, write_pcap
 from iec_data import BoolData, IntData, StructureData
@@ -52,6 +52,8 @@ def test_lenient_trigger_accepts_first_frame_of_new_st_num_once() -> None:
         ([IntData(0)], [IntData(4)], "trip"),
         ([StructureData([BoolData(True), BoolData(False)])], [StructureData([BoolData(False), BoolData(True)])], "mixed"),
         ([BoolData(True)], [BoolData(True)], "unknown"),
+        ([BoolData(True)], [], "unknown"),
+        ([BoolData(True)], None, "unknown"),
     ],
 )
 def test_classify_trigger(prev: object, curr: object, kind: str) -> None:
@@ -68,11 +70,12 @@ def test_dep_token_matching() -> None:
     assert auto_svid_for_goose("X/LLN0$GO$LDPX_GSI_DEP6", "", flows) is None
 
 
-def test_nearest_fault_reference() -> None:
+def test_reference_is_the_last_fault() -> None:
     phase = fault_phase_s(smpcnt=480, offset_s=1)  # 1.1 s into a 4 s cycle
     assert phase == pytest.approx(1.1)
-    assert nearest_fault_t_ref(1000.0 * 4 + 1.124, 4.0, phase) == pytest.approx(4001.1)
-    assert nearest_fault_t_ref(4000.0 + 3.2, 4.0, phase) == pytest.approx(4005.1)
+    assert fault_t_ref(4000.0 + 1.124, 4.0, phase) == pytest.approx(4001.1)
+    assert fault_t_ref(4000.0 + 3.2, 4.0, phase) == pytest.approx(4001.1)  # 2.1 s late
+    assert fault_t_ref(4000.0 + 5.099, 4.0, phase) == pytest.approx(4005.1)  # 1 ms early
 
 
 def test_delta_net_linked_and_unlinked() -> None:

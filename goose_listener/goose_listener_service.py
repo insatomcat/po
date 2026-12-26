@@ -28,6 +28,7 @@ for p in (str(ROOT), str(GOOSE_ROOT)):
 from goose61850.transport import GooseSubscriber, nic_rx_stats  # noqa: E402
 from goose61850.types import GooseFrame  # noqa: E402
 from trigger_classify import classify_trigger  # noqa: E402
+import state_file  # noqa: E402
 
 Key = Tuple[str, str]  # (gocb_ref, go_id)
 
@@ -44,6 +45,7 @@ def _normalize_event_filter(event_filter: str) -> str:
         return EVENT_FILTER_TRIPS_ONLY
     return event_filter
 
+
 DEFAULT_PROBLEM_THRESHOLD_MS = 40.0
 DEMO_DELAY_MARGIN_MS = 45.0
 PROBLEMS_TIME_BUCKET_S = 10.0
@@ -52,6 +54,12 @@ HIST_BIN_MS = 1.0
 NIC_DELTA_SANITY_MAX = 10_000_000
 RING_WINDOW_S = 4.0
 MAX_RING_DUMPS = 80
+MAX_PROBLEMS = 5000
+# A trip this close to the next fault is early (clocks slightly apart) rather than a cycle late.
+EARLY_TRIP_MAX_S = 0.1
+# Overdue trips: looked for at this interval, at most so many reported at once per stream.
+OVERDUE_CHECK_S = 5.0
+OVERDUE_MAX = 10
 CAPTURE_WARMUP_S = 2.0
 CAPTURE_WARMUP_MAX_S = 8.0
 _GL_DIR = Path(__file__).resolve().parent
@@ -100,9 +108,10 @@ def _targets_from_payload(raw_targets: Any) -> List[AnalysisTarget]:
             if raw is None or raw == "":
                 return None
             try:
-                return float(raw)
+                value = float(raw)
             except (TypeError, ValueError):
                 return None
+            return value if math.isfinite(value) else None
 
         def _opt_int(key: str) -> Optional[int]:
             val = _opt_float(key)
@@ -188,43 +197,6 @@ def _missing_slots_between(
     return slots
 
 
-def _index_events_by_key(events: List[TriggerEvent]) -> Dict[Key, List[TriggerEvent]]:
-    idx: Dict[Key, List[TriggerEvent]] = {}
-    for e in events:
-        idx.setdefault(_stream_key(e.gocb_ref, e.go_id), []).append(e)
-    for rows in idx.values():
-        rows.sort(key=lambda ev: ev.ts_goose)
-    return idx
-
-
-def _trips_for_key(events: List[TriggerEvent], key: Key) -> List[TriggerEvent]:
-    return [
-        e for e in events
-        if _stream_key(e.gocb_ref, e.go_id) == key and e.event_kind == "trip"
-    ]
-
-
-def _trips_from_index(index: Dict[Key, List[TriggerEvent]], key: Key) -> List[TriggerEvent]:
-    return [e for e in index.get(key, ()) if e.event_kind == "trip"]
-
-
-def _events_between_trips(
-    events: List[TriggerEvent],
-    key: Key,
-    t_lo: float,
-    t_hi: float,
-    *,
-    limit: int = PROBLEMS_CONTEXT_MAX,
-) -> List[Dict[str, Any]]:
-    """Trips between two faults (excluded), for diagnosis."""
-    return _events_between_indexed(
-        [e for e in events if _stream_key(e.gocb_ref, e.go_id) == key],
-        t_lo,
-        t_hi,
-        limit=limit,
-    )
-
-
 def _event_context_row(e: TriggerEvent) -> Dict[str, Any]:
     return {
         "ts_goose": e.ts_goose,
@@ -289,7 +261,7 @@ def _problem_capture_incomplete(evt: TriggerEvent) -> Dict[str, Any]:
         "sq_num": sq,
         "message": (
             f"sqNum={sq} (sqNum=0 missed by the capture) - "
-            f"Δ={evt.delta_net_ms:.2f} ms non fiable"
+            f"Δ={evt.delta_net_ms:.2f} ms not reliable"
         ),
     }
 
@@ -324,71 +296,73 @@ def _problem_missing_between(
     }
 
 
-def _compute_overdue_missing_problems(
-    targets: Dict[Key, AnalysisTarget],
-    events: List[TriggerEvent],
-    *,
-    running: bool,
-    now: float,
-) -> List[Dict[str, Any]]:
-    """Overdue missing trips since the last one (periodic poll)."""
-    if not running:
+def _faults_between(timing: TargetTiming, t_prev: float, t_next: float) -> List[float]:
+    """Starts of the faults without a trip, between the faults two trips answer."""
+    cycle_s = max(1.0, float(timing.cycle_s or 1.0))
+    first = fault_t_ref(t_prev, cycle_s, timing.phase_s)
+    count = int(round((fault_t_ref(t_next, cycle_s, timing.phase_s) - first) / cycle_s))
+    return [first + k * cycle_s for k in range(1, count)]
+
+
+def _overdue_faults(
+    timing: TargetTiming, t_last: Optional[float], watch_since: float, now: float
+) -> List[float]:
+    """Starts of the faults still without a trip, the latest OVERDUE_MAX.
+
+    Since the fault the last trip answers or, without any trip, since the beginning of the watch.
+    """
+    if timing.cycle_s is None:
         return []
-    problems: List[Dict[str, Any]] = []
-    index = _index_events_by_key(events)
-    for key, target in targets.items():
-        timing = resolve_target_timing(target)
-        if timing.cycle_s is None:
-            continue
-        cycle_s = max(1.0, float(timing.cycle_s))
-        trips = _trips_from_index(index, key)
-        if not trips:
-            continue
-        key_events = index.get(key, ())
-        t_last = trips[-1].ts_goose
-        grace = _missing_grace_s(cycle_s)
-        gap = now - t_last
-        if gap <= cycle_s + grace:
-            continue
-        n_overdue = int((gap - grace) // cycle_s)
-        if n_overdue < 1:
-            continue
-        ts_exp = t_last + n_overdue * cycle_s
-        context = _events_between_indexed(key_events, t_last, now)
-        problems.append({
-            "kind": "missing",
-            "gocb_ref": target.gocb_ref,
-            "go_id": target.go_id,
-            "ts_goose": None,
-            "ts_expected": ts_exp,
-            "delta_net_ms": None,
-            "st_num": None,
-            "message": (
-                f"Missing trip (cycle {cycle_s:.0f} s, "
-                f"gap {gap:.1f} s) - overdue"
-            ),
-            "context": context,
-            "gap_s": round(gap, 3),
-            "cycle_s": cycle_s,
-            "trip_prev_ts": t_last,
-            "trip_next_ts": None,
-        })
-    return _dedupe_problems(problems)
+    cycle_s = max(1.0, float(timing.cycle_s))
+    if t_last is not None:
+        first = fault_t_ref(t_last, cycle_s, timing.phase_s) + cycle_s
+    else:
+        first = last_fault_before(watch_since, cycle_s, timing.phase_s) + cycle_s
+    count = int((now - _missing_grace_s(cycle_s) - first) // cycle_s) + 1
+    return [first + k * cycle_s for k in range(max(0, count - OVERDUE_MAX), count)]
+
+
+def _problem_overdue(
+    target: AnalysisTarget,
+    *,
+    t_last: Optional[float],
+    since: float,
+    ts_exp: float,
+    now: float,
+    context: List[Dict[str, Any]],
+    cycle_s: float,
+) -> Dict[str, Any]:
+    gap = now - since
+    if t_last is None:
+        message = f"No trip since the start, {gap:.1f} s ago (cycle {cycle_s:.0f} s)"
+    else:
+        message = f"Missing trip (cycle {cycle_s:.0f} s, gap {gap:.1f} s) - overdue"
+    return {
+        "kind": "missing",
+        "gocb_ref": target.gocb_ref,
+        "go_id": target.go_id,
+        "ts_goose": None,
+        "ts_expected": ts_exp,
+        "delta_net_ms": None,
+        "st_num": None,
+        "message": message,
+        "context": context,
+        "gap_s": round(gap, 3),
+        "cycle_s": cycle_s,
+        "trip_prev_ts": t_last,
+        "trip_next_ts": None,
+    }
 
 
 def _problem_identity_key(p: Dict[str, Any]) -> Tuple[Any, ...]:
     """Stable key for deduplication and session persistence."""
     kind = p.get("kind")
-    go_id = str(p.get("go_id") or "")
     if kind == "capture_unreliable":
-        return ("capture_unreliable",)
+        return (kind,)
+    stream = (kind, str(p.get("gocb_ref") or ""), str(p.get("go_id") or ""))
     if kind == "missing":
-        return ("missing", go_id, p.get("ts_expected"))
-    if kind == "delay_exceeded":
-        return ("delay_exceeded", go_id, p.get("ts_goose"), p.get("st_num"))
-    if kind == "capture_incomplete":
-        return ("capture_incomplete", go_id, p.get("ts_goose"), p.get("st_num"))
-    return (kind, go_id, p.get("ts_goose"), p.get("ts_expected"), p.get("st_num"))
+        return (*stream, p.get("ts_expected"))
+    return (*stream, p.get("ts_goose"), p.get("st_num"))
 
 
 def _problem_sort_key(p: Dict[str, Any]) -> float:
@@ -467,7 +441,6 @@ def _build_histogram_from_buckets(
     lo_bin = min(all_bins)
     hi_bin = max(all_bins)
     lo = lo_bin * bin_width_ms
-    hi = (hi_bin + 1) * bin_width_ms
     num_bins = hi_bin - lo_bin + 1
     edges = [lo + i * bin_width_ms for i in range(num_bins + 1)]
 
@@ -500,19 +473,6 @@ def _build_histogram_from_buckets(
         "series": series,
         "total": _hist_buckets_total(per_key_buckets),
     }
-
-
-def _dedupe_problems(problems: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Avoid duplicates for one missing trip, without merging the Δ > threshold ones."""
-    deduped: List[Dict[str, Any]] = []
-    seen: Set[Tuple[Any, ...]] = set()
-    for p in sorted(problems, key=_problem_sort_key, reverse=True):
-        key_d = _problem_identity_key(p)
-        if key_d in seen:
-            continue
-        seen.add(key_d)
-        deduped.append(p)
-    return deduped
 
 
 @dataclass
@@ -573,30 +533,6 @@ def list_sv_flow_infos() -> List[SvFlowInfo]:
         except Exception as exc:
             log.warning(f"[GOOSE Listener] Cannot read the SV flows: {exc}")
             raw = []
-    else:
-        try:
-            from sv_service import list_flows_for_listener  # type: ignore
-
-            raw = list(list_flows_for_listener() or [])
-        except Exception:
-            try:
-                from sv_service import flows, flows_lock  # type: ignore
-
-                with flows_lock:
-                    raw = [
-                        {
-                            "name": fr.config.name,
-                            "svid": fr.config.svid,
-                            "fault": fr.config.fault,
-                            "fault_cycle_s": int(fr.config.fault_cycle_s),
-                            "fault_smpcnt": int(getattr(fr.config, "fault_smpcnt", 0)),
-                            "fault_offset_s": int(getattr(fr.config, "fault_offset_s", 0)),
-                        }
-                        for fr in flows.values()
-                    ]
-            except Exception as exc:
-                log.warning(f"[GOOSE Listener] Cannot read the SV flows: {exc}")
-                raw = []
     out: List[SvFlowInfo] = []
     seen: Set[str] = set()
     for item in raw:
@@ -676,13 +612,16 @@ def fault_phase_s(smpcnt: int, offset_s: int) -> float:
     return float(offset_s) + (float(smpcnt) / float(SMP_PER_SEC))
 
 
-def nearest_fault_t_ref(ts_goose: float, cycle_s: float, phase_s: float) -> float:
-    n = math.floor((ts_goose - phase_s) / cycle_s)
-    t0 = n * cycle_s + phase_s
-    t1 = t0 + cycle_s
-    if abs(ts_goose - t1) < abs(ts_goose - t0):
-        return t1
-    return t0
+def last_fault_before(ts: float, cycle_s: float, phase_s: float) -> float:
+    return math.floor((ts - phase_s) / cycle_s) * cycle_s + phase_s
+
+
+def fault_t_ref(ts_goose: float, cycle_s: float, phase_s: float) -> float:
+    """Start of the fault a GOOSE answers: the last one before it, so that a late trip shows as late."""
+    t_ref = last_fault_before(ts_goose, cycle_s, phase_s)
+    if t_ref + cycle_s - ts_goose < min(EARLY_TRIP_MAX_S, cycle_s / 10.0):
+        t_ref += cycle_s
+    return t_ref
 
 
 def apply_auto_svid(
@@ -763,7 +702,7 @@ def compute_delta_net_ms(
     ts_goose: float, delay_ms: float, timing: TargetTiming
 ) -> Tuple[float, float]:
     if timing.linked and timing.cycle_s is not None:
-        t_ref = nearest_fault_t_ref(ts_goose, timing.cycle_s, timing.phase_s)
+        t_ref = fault_t_ref(ts_goose, timing.cycle_s, timing.phase_s)
     else:
         t_ref = float(math.floor(ts_goose))
     return (ts_goose - t_ref) * 1000.0 - delay_ms, t_ref
@@ -840,7 +779,7 @@ class TriggerEvent:
     app_id: int
     st_num: int
     sq_num: int
-    ts_seconde_pile: float
+    ts_ref: float
     delta_net_ms: float
     processing_lag_ms: float = 0.0
     event_kind: str = "unknown"
@@ -854,7 +793,7 @@ class GooseListenerManager:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _capture_thread: Optional[threading.Thread] = field(default=None, repr=False)
     _subscriber: Optional[object] = field(default=None, repr=False)
-    _capture_active: bool = field(default=False, repr=False)
+    _capture_stop: threading.Event = field(default_factory=threading.Event, repr=False)  # of that thread
     _mode: str = "idle"  # idle | scan | analyze
     _last_error: Optional[str] = field(default=None, repr=False)
 
@@ -863,7 +802,7 @@ class GooseListenerManager:
     _scan_duration_s: float = 5.0
     _scan_entries: Dict[Key, ScanEntry] = field(default_factory=dict, repr=False)
 
-    # Analyse
+    # Analysis
     _targets: Dict[Key, AnalysisTarget] = field(default_factory=dict, repr=False)
     _last_st_num: Dict[Key, int] = field(default_factory=dict, repr=False)
     _last_trigger_st: Dict[Key, int] = field(default_factory=dict, repr=False)
@@ -871,7 +810,6 @@ class GooseListenerManager:
     _event_filter: str = EVENT_FILTER_TRIPS_ONLY
     _problem_threshold_ms: float = DEFAULT_PROBLEM_THRESHOLD_MS
     _events: Deque[TriggerEvent] = field(default_factory=lambda: deque(maxlen=10000), repr=False)
-    _events_by_key: Dict[Key, List[float]] = field(default_factory=dict, repr=False)
     _hist_all_buckets: HistBuckets = field(default_factory=dict, repr=False)
     _hist_trip_buckets: HistBuckets = field(default_factory=dict, repr=False)
     _events_rev: int = field(default=0, repr=False)
@@ -885,11 +823,16 @@ class GooseListenerManager:
     _analysis_baseline_active: bool = field(default=False, repr=False)
     _analysis_warmup_deadline: float = field(default=0.0, repr=False)
     _analysis_warmup_started: float = field(default=0.0, repr=False)
-    _problems_ram: List[Dict[str, Any]] = field(default_factory=list, repr=False)
+    _problems_ram: Deque[Dict[str, Any]] = field(default_factory=deque, repr=False)  # the last MAX_PROBLEMS
+    _problems_total: int = field(default=0, repr=False)
     _problem_identity_keys: Set[Tuple[Any, ...]] = field(default_factory=set, repr=False)
     _last_trip_ts: Dict[Key, float] = field(default_factory=dict, repr=False)
+    _watch_since: float = field(default=0.0, repr=False)  # start of the analysis, or its last reset
+    _overdue_until: Dict[Key, float] = field(default_factory=dict, repr=False)  # last missing trip reported
+    _next_overdue_check: float = field(default=0.0, repr=False)
     _ring_dump_records: List[Dict[str, Any]] = field(default_factory=list, repr=False)
     _ring_dump_seq: int = field(default=0, repr=False)
+    _dumps_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)  # the records and their files
     _analysis_started_at: float = field(default=0.0, repr=False)
 
     MAX_EVENTS = 10000
@@ -897,9 +840,8 @@ class GooseListenerManager:
 
     def _ensure_capture_if_needed(self) -> None:
         with self._lock:
-            if self._mode not in ("scan", "analyze"):
-                return
-        self._ensure_capture()
+            if self._mode in ("scan", "analyze"):
+                self._ensure_capture_locked()
 
     def _analysis_cache_key(
         self,
@@ -926,11 +868,7 @@ class GooseListenerManager:
     def _poll_snapshot(self, *, load_events: bool = True) -> _PollSnapshot:
         with self._lock:
             self._expire_scan_if_due()
-            capture_running = bool(
-                self._capture_thread
-                and self._capture_thread.is_alive()
-                and self._capture_active
-            )
+            capture_running = self._capture_running_locked()
             scan_running = self._mode == "scan"
             analysis_running = self._mode == "analyze"
             return _PollSnapshot(
@@ -961,16 +899,28 @@ class GooseListenerManager:
         )
         return {k: dict(v) for k, v in src.items()}
 
-    def _ensure_capture(self) -> None:
-        if self._capture_thread and self._capture_thread.is_alive():
+    def _capture_running_locked(self) -> bool:
+        thread = self._capture_thread
+        return thread is not None and thread.is_alive() and not self._capture_stop.is_set()
+
+    def _ensure_capture_locked(self) -> None:
+        """Start a capture thread unless one runs; one already told to stop is left to end by itself."""
+        if self._capture_running_locked():
             return
-        self._capture_active = True
-        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+        stop = threading.Event()
+
+        def on_frame(frame: GooseFrame) -> None:
+            if not stop.is_set():
+                self._on_frame(frame)
+
+        self._subscriber = sub = GooseSubscriber(iface=self.iface, callback=on_frame)
+        self._capture_stop = stop
+        self._capture_thread = threading.Thread(target=self._capture_loop, args=(sub, stop), daemon=True)
         self._capture_thread.start()
 
     def _stop_capture_if_idle(self) -> None:
         if self._mode == "idle":
-            self._capture_active = False
+            self._capture_stop.set()
 
     def _expire_scan_if_due(self) -> None:
         """End a scan whose duration has elapsed (_lock held)."""
@@ -978,23 +928,23 @@ class GooseListenerManager:
             self._mode = "idle"
             self._stop_capture_if_idle()
 
-    def _capture_should_stop(self) -> bool:
-        with self._lock:
-            if not self._capture_active:
-                return True
-            self._expire_scan_if_due()
-            return not self._capture_active
+    def _capture_loop(self, sub: GooseSubscriber, stop: threading.Event) -> None:
+        def should_stop() -> bool:
+            """Called several times per second: what must be done without a page open is done here."""
+            with self._lock:
+                if not stop.is_set():
+                    self._expire_scan_if_due()
+            if not stop.is_set():
+                self._report_overdue(time.time())
+            return stop.is_set()
 
-    def _capture_loop(self) -> None:
-        sub = GooseSubscriber(iface=self.iface, callback=self._on_frame)
-        self._subscriber = sub
-        while self._capture_active:
+        while not stop.is_set():
             try:
-                sub.run_until(should_stop=self._capture_should_stop)
+                sub.run_until(should_stop=should_stop)
             except Exception as exc:
                 with self._lock:
                     self._last_error = str(exc)
-                time.sleep(0.5)
+                stop.wait(0.5)
 
     def _on_frame(self, frame: GooseFrame) -> None:
         ts_goose = frame.ts_rx if frame.ts_rx is not None else time.time()
@@ -1025,11 +975,6 @@ class GooseListenerManager:
                 ent.frames += 1
             return
 
-        prev_data_copy: Optional[list] = None
-        pdu_data_copy: Optional[list] = None
-        delay_ms = 0.0
-        is_trigger = False
-
         with self._lock:
             if self._mode != "analyze":
                 return
@@ -1055,11 +1000,7 @@ class GooseListenerManager:
                 return
 
             delay_ms = target.delay_ms
-            pdu_data_copy = list(pdu.all_data) if pdu.all_data else None
-            is_trigger = True
-
-        if not is_trigger:
-            return
+            pdu_data_copy = list(pdu.all_data or [])
 
         timing = resolve_target_timing(target)
         delta_ms, t_ref = compute_delta_net_ms(ts_goose, delay_ms, timing)
@@ -1071,7 +1012,7 @@ class GooseListenerManager:
             app_id=frame.app_id,
             st_num=pdu.st_num,
             sq_num=pdu.sq_num,
-            ts_seconde_pile=t_ref,
+            ts_ref=t_ref,
             delta_net_ms=delta_ms,
             processing_lag_ms=max(0.0, (ts_now - ts_goose) * 1000.0),
             event_kind=kind,
@@ -1081,8 +1022,7 @@ class GooseListenerManager:
         with self._lock:
             if self._mode != "analyze":
                 return
-            if pdu_data_copy is not None:
-                self._last_all_data[key] = pdu_data_copy
+            self._last_all_data[key] = pdu_data_copy
             self._last_trigger_st[key] = pdu.st_num
             pending_problems: List[Dict[str, Any]] = []
             if kind == "trip":
@@ -1099,7 +1039,6 @@ class GooseListenerManager:
             if self._event_passes_filter_unlocked(evt):
                 self._events.append(evt)
                 self._events_rev += 1
-                self._events_by_key.setdefault(key, []).append(delta_ms)
         if pending_problems:
             self._accumulate_problems(pending_problems)
 
@@ -1130,28 +1069,13 @@ class GooseListenerManager:
         try:
             with self._lock:
                 payload = self._analysis_state_dict_unlocked()
-            tmp_path = ANALYSIS_STATE_PATH.with_suffix(
-                ANALYSIS_STATE_PATH.suffix + ".tmp"
-            )
-            tmp_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp_path.replace(ANALYSIS_STATE_PATH)
+            state_file.write_json(ANALYSIS_STATE_PATH, payload)
         except (OSError, TypeError, ValueError) as exc:
             log.error(f"[GOOSE Listener] Cannot save the state: {exc}")
 
     def restore_analysis_if_needed(self) -> None:
         """Restore the mappings; restart the analysis if it was running (without its history)."""
-        if not ANALYSIS_STATE_PATH.exists():
-            return
-        try:
-            raw = json.loads(ANALYSIS_STATE_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            log.warning(
-                f"[GOOSE Listener] Cannot load {ANALYSIS_STATE_PATH}: {exc}"
-            )
-            return
+        raw = state_file.read_json(ANALYSIS_STATE_PATH)
         if not isinstance(raw, dict):
             return
         targets = _targets_from_payload(raw.get("targets"))
@@ -1167,9 +1091,10 @@ class GooseListenerManager:
             str(raw.get("event_filter") or EVENT_FILTER_TRIPS_ONLY).strip()
         )
         with self._lock:
-            if threshold_ms is not None and threshold_ms >= 0:
+            if threshold_ms is not None and 0 <= threshold_ms < math.inf:
                 self._problem_threshold_ms = threshold_ms
-            self._event_filter = event_filter
+            if event_filter in VALID_EVENT_FILTERS:
+                self._event_filter = event_filter
         was_running = bool(raw.get("running"))
         if was_running and targets:
             err: Optional[str] = None
@@ -1245,7 +1170,7 @@ class GooseListenerManager:
             self._scan_deadline = time.time() + duration_s
             self._scan_entries.clear()
             self._last_error = None
-        self._ensure_capture()
+            self._ensure_capture_locked()
         return None
 
     def scan_status(self) -> Dict[str, Any]:
@@ -1285,13 +1210,12 @@ class GooseListenerManager:
     ) -> Optional[str]:
         with self._lock:
             if threshold_ms is not None:
-                if threshold_ms < 0:
+                if not 0 <= threshold_ms < math.inf:
                     return "The threshold must be >= 0 ms."
                 self._problem_threshold_ms = float(threshold_ms)
             self._analysis_poll_cache.key = None
         self._persist_analysis_state()
         return None
-
 
     def inject_demo_delay(
         self,
@@ -1320,7 +1244,7 @@ class GooseListenerManager:
             now = time.time()
             timing = resolve_target_timing(target)
             if timing.linked and timing.cycle_s is not None:
-                t_ref = nearest_fault_t_ref(now, timing.cycle_s, timing.phase_s)
+                t_ref = fault_t_ref(now, timing.cycle_s, timing.phase_s)
             else:
                 t_ref = float(math.floor(now))
             ts_goose = t_ref + offset_ms / 1000.0
@@ -1341,7 +1265,7 @@ class GooseListenerManager:
                 app_id=app_id,
                 st_num=st_num,
                 sq_num=0,
-                ts_seconde_pile=t_ref,
+                ts_ref=t_ref,
                 delta_net_ms=delta_ms,
                 processing_lag_ms=0.0,
                 event_kind="trip",
@@ -1351,7 +1275,6 @@ class GooseListenerManager:
             if self._event_passes_filter_unlocked(evt):
                 self._events.append(evt)
                 self._events_rev += 1
-                self._events_by_key.setdefault(key, []).append(delta_ms)
             self._analysis_poll_cache.key = None
             problem = _problem_delay_exceeded(evt, threshold_ms)
             problem["demo"] = True
@@ -1390,18 +1313,17 @@ class GooseListenerManager:
                 key = _stream_key(t.gocb_ref, t.go_id)
                 self._targets[key] = t
             self._events.clear()
-            self._events_by_key.clear()
             self._hist_all_buckets.clear()
             self._hist_trip_buckets.clear()
-            self._problems_ram.clear()
-            self._problem_identity_keys.clear()
+            self._clear_problems_locked()
             self._last_trip_ts.clear()
+            self._overdue_until.clear()
             self._events_rev = 0
             self._targets_frozen = frozenset(self._targets.keys())
             self._analysis_poll_cache.key = None
             self._last_error = None
-            self._analysis_started_at = time.time()
-        self._ensure_capture()
+            self._analysis_started_at = self._watch_since = time.time()
+            self._ensure_capture_locked()
         self._enable_ring_capture()
         self._schedule_capture_baseline()
         self._persist_analysis_state()
@@ -1425,49 +1347,47 @@ class GooseListenerManager:
 
     def reset_session(self) -> None:
         """Clear events, histogram and problems; the analysis goes on."""
-        dumps_to_delete: List[Dict[str, Any]] = []
-        analyzing = False
         with self._lock:
             self._events.clear()
-            self._events_by_key.clear()
             self._hist_all_buckets.clear()
             self._hist_trip_buckets.clear()
-            self._problems_ram.clear()
-            self._problem_identity_keys.clear()
+            self._clear_problems_locked()
             self._last_trip_ts.clear()
+            self._overdue_until.clear()
+            self._watch_since = time.time()
             self._events_rev += 1
             self._analysis_poll_cache.key = None
-            dumps_to_delete = list(self._ring_dump_records)
-            self._ring_dump_records.clear()
             analyzing = self._mode == "analyze"
-        for rec in dumps_to_delete:
-            for key in ("path", "meta_path"):
-                p = rec.get(key)
-                if isinstance(p, Path):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        self._delete_session_dumps()
         if analyzing:
             self._schedule_capture_baseline()
 
     def clear_problems(self) -> None:
         """Clear only the problem list (and its PCAP dumps); the analysis goes on."""
-        dumps_to_delete: List[Dict[str, Any]] = []
         with self._lock:
-            self._problems_ram.clear()
-            self._problem_identity_keys.clear()
+            self._clear_problems_locked()
             self._analysis_poll_cache.key = None
-            dumps_to_delete = list(self._ring_dump_records)
-            self._ring_dump_records.clear()
-        for rec in dumps_to_delete:
-            for key in ("path", "meta_path"):
-                p = rec.get(key)
-                if isinstance(p, Path):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        self._delete_session_dumps()
+
+    def _clear_problems_locked(self) -> None:
+        self._problems_ram.clear()
+        self._problem_identity_keys.clear()
+        self._problems_total = 0
+
+    def _delete_session_dumps(self) -> None:
+        """Delete the PCAPs written since the service started; those of earlier runs stay."""
+        with self._dumps_lock:
+            for rec in [r for r in self._ring_dump_records if not r.get("earlier_run")]:
+                self._ring_dump_records.remove(rec)
+                self._delete_dump_files(rec)
+
+    @staticmethod
+    def _delete_dump_files(rec: Dict[str, Any]) -> None:
+        for key in ("path", "meta_path"):
+            try:
+                rec[key].unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning(f"[GOOSE Listener] Cannot delete {rec[key]}: {exc}")
 
     def _scan_from_snapshot(self, snap: _PollSnapshot, now: float) -> Dict[str, Any]:
         remaining = (
@@ -1504,6 +1424,7 @@ class GooseListenerManager:
         )
         threshold_ms = snap.threshold_ms
 
+        self._report_overdue(now)
         cache_key = self._analysis_cache_key(snap, now)
         cache = self._analysis_poll_cache
         histogram = _build_histogram_from_buckets(snap.hist_buckets, targets_snap)
@@ -1529,13 +1450,6 @@ class GooseListenerManager:
                 }
                 for e in filtered_events[-PANEL_EVENTS_MAX:]
             ]
-            live_problems = _compute_overdue_missing_problems(
-                targets_snap,
-                all_events,
-                running=running,
-                now=now,
-            )
-            self._accumulate_problems(live_problems)
             cache.key = cache_key
             cache.filtered_count = filtered_count
             cache.events_recent = events_recent
@@ -1554,7 +1468,7 @@ class GooseListenerManager:
                     "st_num": None,
                     "sq_num": None,
                     "message": (
-                        "Capture non fiable - mesures invalides : "
+                        "Unreliable capture, measurements not valid: "
                         f"{capture_rel['invalid_reason']}"
                     ),
                 },
@@ -1562,6 +1476,7 @@ class GooseListenerManager:
 
         with self._lock:
             problems_all = list(self._problems_ram)
+            problem_count = self._problems_total
 
         problems_recent = sorted(
             problems_all,
@@ -1585,7 +1500,7 @@ class GooseListenerManager:
                 "threshold_ms": threshold_ms,
             },
             "problems": problems_recent,
-            "problem_count": len(problems_all),
+            "problem_count": problem_count,
             "problems_panel_max": PANEL_PROBLEMS_MAX,
             "sv_flows": sv_flows_public(),
             "last_error": snap.last_error,
@@ -1615,10 +1530,12 @@ class GooseListenerManager:
     def export_problems_txt(self) -> str:
         with self._lock:
             problems = list(self._problems_ram)
+            total = self._problems_total
         if not problems:
             return "# No problem detected\n"
         ordered = sorted(problems, key=_problem_sort_key)
-        header = f"# GOOSE Listener - {len(ordered)} problem(s) (session)\n"
+        dropped = f", the last {len(ordered)} below" if total > len(ordered) else ""
+        header = f"# GOOSE Listener - {total} problem(s) (session){dropped}\n"
         return header + "\n".join(_problem_export_line(p) for p in ordered) + "\n"
 
     def _enable_ring_capture(self) -> None:
@@ -1673,7 +1590,10 @@ class GooseListenerManager:
                 if _stream_key(e.gocb_ref, e.go_id) == key
             ]
             context = _events_between_indexed(key_events, t_prev, t_next)
-            for ts_exp in _missing_slots_between(t_prev, t_next, cycle_s):
+            reported = self._overdue_until.get(key, 0.0)
+            for ts_exp in _faults_between(timing, t_prev, t_next):
+                if ts_exp <= reported + 0.001:  # already seen as overdue
+                    continue
                 out.append(
                     _problem_missing_between(
                         target,
@@ -1692,6 +1612,32 @@ class GooseListenerManager:
             out.append(_problem_delay_exceeded(evt, threshold_ms))
         return out
 
+    def _report_overdue(self, now: float) -> None:
+        """Report the trips that do not come, from a relay that stopped or never answered."""
+        problems: List[Dict[str, Any]] = []
+        with self._lock:
+            if self._mode != "analyze" or now < self._next_overdue_check:
+                return
+            self._next_overdue_check = now + OVERDUE_CHECK_S
+            for key, target in self._targets.items():
+                timing = resolve_target_timing(target, [])
+                t_last = self._last_trip_ts.get(key)
+                reported = self._overdue_until.get(key, 0.0)
+                slots = [t for t in _overdue_faults(timing, t_last, self._watch_since, now) if t > reported + 0.001]
+                if not slots:
+                    continue
+                since = self._watch_since if t_last is None else t_last
+                rows = [e for e in self._events if _stream_key(e.gocb_ref, e.go_id) == key]
+                context = _events_between_indexed(rows, since, now)
+                self._overdue_until[key] = slots[-1]
+                cycle_s = max(1.0, float(timing.cycle_s or 1.0))
+                problems += [
+                    _problem_overdue(target, t_last=t_last, since=since, ts_exp=ts_exp, now=now, context=context,
+                                     cycle_s=cycle_s)
+                    for ts_exp in slots
+                ]
+        self._accumulate_problems(problems)
+
     def _accumulate_problems(self, live: List[Dict[str, Any]]) -> None:
         """Add new problems to the session list (independent of the 10k events)."""
         new_entries: List[Dict[str, Any]] = []
@@ -1703,11 +1649,20 @@ class GooseListenerManager:
                 entry = dict(p)
                 self._problems_ram.append(entry)
                 self._problem_identity_keys.add(key)
+                self._problems_total += 1
+                if len(self._problems_ram) > MAX_PROBLEMS:
+                    self._problem_identity_keys.discard(_problem_identity_key(self._problems_ram.popleft()))
                 new_entries.append(entry)
+        if not new_entries:
+            return
+        try:  # seen at once, they share the same last seconds of traffic: one PCAP
+            meta = self._save_ring_snapshot(new_entries[-1])
+        except OSError as exc:  # disk full: the problems are reported all the same
+            log.error(f"[GOOSE Listener] Cannot write a PCAP: {exc}")
+            return
+        if meta is None:
+            return
         for entry in new_entries:
-            meta = self._save_ring_snapshot(entry)
-            if meta is None:
-                continue
             entry["dump_id"] = meta["dump_id"]
             entry["dump_packets"] = meta["packet_count"]
             entry["dump_problem_ts"] = meta.get("problem_ts")
@@ -1718,17 +1673,16 @@ class GooseListenerManager:
         packets = self._ring_snapshot_packets()
         if not packets:
             return None
-        gl_dir = str(Path(__file__).resolve().parent)
-        if gl_dir not in sys.path:
-            sys.path.insert(0, gl_dir)
         from goose_ring_pcap import write_pcap, _safe_slug  # noqa: WPS433
 
         kind = str(problem.get("kind") or "problem")
         go_id = str(problem.get("go_id") or "")
-        self._ring_dump_seq += 1
+        with self._dumps_lock:
+            self._ring_dump_seq += 1
+            seq = self._ring_dump_seq
         slug = _safe_slug(go_id or kind)
         dump_id = (
-            f"{self._ring_dump_seq:04d}_"
+            f"{seq:04d}_"
             f"{time.strftime('%Y%m%d_%H%M%S')}_{kind}_{slug}"
         )
         path = DUMPS_DIR / f"{dump_id}.pcap"
@@ -1756,22 +1710,45 @@ class GooseListenerManager:
             "packet_newest_ts": packets[-1][0] if packets else None,
             "problem_key": _problem_identity_key(problem),
         }
-        self._ring_dump_records.append(meta)
-        self._prune_ring_dumps()
+        with self._dumps_lock:
+            self._ring_dump_records.append(meta)
+            while len(self._ring_dump_records) > MAX_RING_DUMPS:
+                self._delete_dump_files(self._ring_dump_records.pop(0))
         return meta
 
-    def _prune_ring_dumps(self) -> None:
-        while len(self._ring_dump_records) > MAX_RING_DUMPS:
-            old = self._ring_dump_records.pop(0)
-            for key in ("path", "meta_path"):
-                p = old.get(key)
-                if isinstance(p, Path):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+    def find_earlier_dumps(self) -> None:
+        """List the PCAPs left by earlier runs, so that they count in MAX_RING_DUMPS too."""
+        found: List[Dict[str, Any]] = []
+        for path in DUMPS_DIR.glob("*.pcap"):
+            try:
+                created_at = path.stat().st_mtime
+            except OSError:
+                continue
+            meta_path = path.with_suffix(".meta.json")
+            try:
+                saved = json.loads(meta_path.read_text(encoding="utf-8"))
+                problem, capture = dict(saved["problem"]), dict(saved["capture"])
+            except (OSError, ValueError, KeyError, TypeError):
+                problem, capture = {}, {}
+            found.append({
+                "dump_id": path.name[: -len(".pcap")],
+                "path": path,
+                "meta_path": meta_path,
+                "created_at": created_at,
+                "reason": problem.get("kind"),
+                "go_id": problem.get("go_id") or "",
+                "packet_count": capture.get("packet_count"),
+                "problem_ts": problem.get("ts_goose") or problem.get("ts_expected"),
+                "packet_oldest_ts": capture.get("oldest_ts"),
+                "packet_newest_ts": capture.get("newest_ts"),
+                "earlier_run": True,
+            })
+        with self._dumps_lock:
+            self._ring_dump_records = sorted(found, key=lambda r: r["created_at"]) + self._ring_dump_records
 
     def list_ring_dumps(self) -> Dict[str, Any]:
+        with self._dumps_lock:
+            records = list(self._ring_dump_records)
         dumps = [
             {
                 "dump_id": rec["dump_id"],
@@ -1784,7 +1761,7 @@ class GooseListenerManager:
                 "packet_oldest_ts": rec.get("packet_oldest_ts"),
                 "packet_newest_ts": rec.get("packet_newest_ts"),
             }
-            for rec in reversed(self._ring_dump_records)
+            for rec in reversed(records)
         ]
         return {
             "window_s": RING_WINDOW_S,
@@ -1798,12 +1775,6 @@ class GooseListenerManager:
         safe = (dump_id or "").strip()
         if not safe or "/" in safe or "\\" in safe or ".." in safe:
             return None
-        for rec in self._ring_dump_records:
-            if rec.get("dump_id") == safe:
-                path = rec.get("path")
-                if isinstance(path, Path) and path.is_file():
-                    return path.read_bytes()
-                return None
         path = DUMPS_DIR / f"{safe}.pcap"
         if path.is_file():
             return path.read_bytes()
@@ -1883,6 +1854,7 @@ class GooseListenerManager:
             "nic": dict(stats.get("nic", {})),
             "kernel_drop": int(mux.get("kernel_drop", 0)),
             "sv_queue_drops": int(mux.get("sv_queue_drops", 0)),
+            "goose_queue_drops": int(mux.get("goose_queue_drops", 0)),
         }
 
     def _capture_reliability(self, *, analysis_running: bool) -> Dict[str, Any]:
@@ -1917,12 +1889,18 @@ class GooseListenerManager:
             )
             if drops_delta:
                 reasons.append(f"{drops_delta} frame(s) lost (Python GOOSE queue)")
+            goose_q_drop_delta = max(
+                0,
+                int(mux.get("goose_queue_drops", 0)) - int(baseline.get("goose_queue_drops", 0)),
+            )
+            if goose_q_drop_delta:
+                reasons.append(f"{goose_q_drop_delta} frame(s) lost (GOOSE queue of the shared capture)")
             if queue_size > self.CAPTURE_QUEUE_WARN:
-                reasons.append(f"file GOOSE {queue_size} (retard traitement)")
+                reasons.append(f"GOOSE queue at {queue_size} (processing lags behind)")
             if kernel_drop_delta:
                 reasons.append(f"capture drop +{kernel_drop_delta}")
             if sv_q_drop_delta:
-                reasons.append(f"file SV +{sv_q_drop_delta}")
+                reasons.append(f"SV queue drops +{sv_q_drop_delta}")
             bpf_mode = mux.get("bpf_mode")
             capture_ok = kernel_drop_delta == 0
             missed = nic_delta.get("rx_missed_errors", 0)
@@ -2005,8 +1983,9 @@ def init_goose_listener(iface: str) -> GooseListenerManager:
         if _manager is not None and _manager.iface == iface:
             return _manager
         if _manager is not None:
-            _manager._capture_active = False
+            _manager._capture_stop.set()
         _manager = GooseListenerManager(iface=iface)
+        _manager.find_earlier_dumps()
         return _manager
 
 
