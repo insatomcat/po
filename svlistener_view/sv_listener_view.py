@@ -10,7 +10,7 @@ and for the selected one computes phasors (96-sample DFT at 50 Hz),
 inter-frame delays and missing samples.
 
 Standalone run: SVVIEW_INTERFACE=eth1 python3 svlistener_view/sv_listener_view.py
-(optional SVVIEW_PORT, SVVIEW_WINDOW, SVVIEW_SCALE, SVVIEW_ASPECT).
+(optional SVVIEW_PORT, SVVIEW_WINDOW).
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -48,7 +49,7 @@ I_SCALE = 1000
 V_SCALE = 100
 SMP_PER_CYCLE = 96  # 4800/50 Hz
 SMP_MOD = 4800  # smpCnt wrap (4800 samples/sec)
-CIRCLE_RADIUS = 8
+WINDOW_MAX_S = 3600.0  # the statistics keep one entry per second
 
 
 def _channels(pdu: sv_codec.SvPDU) -> list[tuple[str, int, list[int]]]:
@@ -72,6 +73,7 @@ def _channels(pdu: sv_codec.SvPDU) -> list[tuple[str, int, list[int]]]:
 # Streams already decoded: key -> (svIDs, usable ASDUs per frame, next full decode, monotonic).
 _KNOWN_STREAMS: dict[bytes, tuple[frozenset, int, float]] = {}
 STREAM_REFRESH_S = 1.0
+MAX_KNOWN_STREAMS = 1000
 
 
 def _stream_key(raw: bytes) -> bytes | None:
@@ -118,161 +120,71 @@ def compute_phasor_from_samples(
     return mag, phase
 
 
-def draw_arrow(grid: list[list[str]], cx: int, cy: int, angle_rad: float, length: float, ch: str) -> None:
-    """Draw an arrow from (cx, cy) towards angle, length in grid units."""
-    if length < 0.3:
-        return
-    # angle: 0 = right, pi/2 = up (y decreases in ASCII)
-    dx = length * math.cos(angle_rad)
-    dy = -length * math.sin(angle_rad)
-    ex = cx + dx
-    ey = cy + dy
-    steps = max(1, int(length * 2))
-    for i in range(1, steps + 1):
-        t = i / steps
-        x = int(round(cx + dx * t))
-        y = int(round(cy + dy * t))
-        if 0 <= y < len(grid) and 0 <= x < len(grid[0]):
-            if t >= 0.9:
-                grid[y][x] = ch
-            elif grid[y][x] == " ":
-                grid[y][x] = "·"
+def _wrap_deg(angle: float) -> float:
+    """The same angle between -180 and 180 degrees."""
+    return (angle + 180.0) % 360.0 - 180.0
 
 
-def draw_ellipse(grid: list[list[str]], cx: int, cy: int, rx: int, ry: int) -> None:
-    """Draw an ASCII ellipse centred on (cx, cy), radii rx (horizontal) and ry (vertical)."""
-    chars = ".-'`"
-    for i in range(-ry, ry + 1):
-        for j in range(-rx, rx + 1):
-            # (j/rx)^2 + (i/ry)^2 = 1 on the edge
-            d = math.sqrt((j / rx) ** 2 + (i / ry) ** 2) if rx > 0 and ry > 0 else 0
-            if 0.92 <= d <= 1.08:
-                y, x = cy + i, cx + j
-                if 0 <= y < len(grid) and 0 <= x < len(grid[0]):
-                    idx = min(int((d - 0.92) / 0.16 * len(chars)), len(chars) - 1)
-                    if idx < 0:
-                        idx = 0
-                    c = chars[idx] if grid[y][x] == " " else grid[y][x]
-                    grid[y][x] = c
+def new_stats() -> dict:
+    """Counters of the capture and statistics of the selected svID."""
+    return {
+        "capture_running": False,
+        "capture_mode": "shared",
+        "capture_heartbeat": None,
+        "capture_packets": 0,
+        "sv_packets": 0,
+        "asdu_seen": 0,
+        "parse_errors": 0,
+        "capture_loop_errors": 0,
+        "last_error": None,
+        "last_error_at": None,
+        **_svid_stats(),
+    }
 
 
-def render_phasor_circle(
-    width: int, height: int,
-    phasors: list[tuple[float, float]], scale: float, label: str,
-    scale_pct: float = 100.0, aspect: float = 24/10
-) -> list[list[str]]:
-    """
-    ASCII grid: an ellipse with 3 arrows (magnitude, phase_rad).
-    phase: 0 = right, trigonometric circle.
-    scale_pct: 100 = base, 200 = twice the radius.
-    aspect: height/width ratio of a character (1.78 for a round circle on VGA).
-    """
-    sf = max(0.25, scale_pct / 100.0)
-    grid = [[" " for _ in range(width)] for _ in range(height)]
-    cx, cy = width // 2, height // 2
-    ry = int((min(cy, CIRCLE_RADIUS) - 1) * sf)
-    rx = int(min(cx - 1, ry * aspect))
-    ry = min(ry, cy - 1)
-    rx = min(rx, cx - 1)
-    draw_ellipse(grid, cx, cy, rx, ry)
-
-    r_arrow = max(1, min(rx, ry) - 1)
-    max_mag = max((p[0] for p in phasors), default=1.0)
-    scale_len = r_arrow / max(max_mag * scale, 1e-6)
-
-    chars = ["A", "B", "C"]
-    for i, (mag, phase_rad) in enumerate(phasors):
-        length = mag * scale_len
-        ch = chars[i]
-        draw_arrow(grid, cx, cy, phase_rad, length, ch)
-
-    for i, c in enumerate(list(label)):
-        x = cx - len(label) // 2 + i
-        if 0 <= x < width:
-            grid[0][x] = c
-    return grid
+def _svid_stats() -> dict:
+    return {
+        "last_pkt_time": None,
+        "last_smpcnt": None,
+        "delay": None,  # (min, max) between two frames since the selection, s
+        "sync": None,  # (min, max) from the nearest second to smpCnt 0, s
+        "misses_all": 0,
+        # One entry per second of the window, whatever the frame rate:
+        # [second, delay (min, max), sync (min, max), missing samples]
+        "seconds": deque(),
+    }
 
 
-def render_phasor_display(
-    u_arrows: list[tuple[float, float]], i_arrows: list[tuple[float, float]],
-    u_mags: list[float], i_mags: list[float],
-    scale_pct: float = 100.0, aspect: float = 24/10
-) -> str:
-    """The two circles with their phasors (mag, phase)."""
-    sf = max(0.25, scale_pct / 100.0)
-    w = int(55 * sf)
-    h = int(21 * sf)
-    u_scale = 0.015 if max(u_mags) > 0 else 0.01
-    i_scale = 0.02 if max(i_mags) > 0 else 0.01
-    grid_u = render_phasor_circle(w, h, u_arrows, u_scale, "U (V)", scale_pct, aspect)
-    grid_i = render_phasor_circle(w, h, i_arrows, i_scale, "I (A)", scale_pct, aspect)
-    lines = []
-    for row_u, row_i in zip(grid_u, grid_i):
-        lines.append("".join(row_u) + "    " + "".join(row_i))
-    return "\n".join(lines)
+def _widen(span: tuple[float, float] | None, value: float) -> tuple[float, float]:
+    return (value, value) if span is None else (min(span[0], value), max(span[1], value))
 
 
-def render_display(
-    u_vals: list[float], i_vals: list[float],
-    u_scale: float = 0.01, i_scale: float = 0.002,
-    scale_pct: float = 100.0, aspect: float = 24/10
-) -> str:
-    """Instant view: 3 arrows at 0°, -120°, -240°, length = value."""
-    w, h = 55, 21
-    u_arrows = [(abs(v), 0.0 if v >= 0 else math.pi) if i == 0 else
-                (abs(v), math.radians(-120) if v >= 0 else math.radians(60)) if i == 1 else
-                (abs(v), math.radians(-240) if v >= 0 else math.radians(120))
-                for i, v in enumerate(u_vals)]
-    i_arrows = [(abs(v), 0.0 if v >= 0 else math.pi) if i == 0 else
-                (abs(v), math.radians(-120) if v >= 0 else math.radians(60)) if i == 1 else
-                (abs(v), math.radians(-240) if v >= 0 else math.radians(120))
-                for i, v in enumerate(i_vals)]
-    return render_phasor_display(
-        u_arrows, i_arrows,
-        [abs(v) for v in u_vals], [abs(v) for v in i_vals],
-        scale_pct, aspect
-    )
+def _span_us(spans: list) -> str:
+    known = [s for s in spans if s is not None]
+    if not known:
+        return "-"
+    return f"min={min(s[0] for s in known) * 1e6:.2f} max={max(s[1] for s in known) * 1e6:.2f}"
 
 
 def compute_display_data(
     buf: list, stats: dict, stats_lock: threading.Lock,
     config: dict, svid: str | None
 ) -> dict:
-    """Display data (phasors, statistics) for the console or the API."""
+    """Display data (phasors, statistics) for the API."""
     out: dict = {"svid": svid, "samples_count": len(buf)}
     if svid and buf:
-        with stats_lock:
-            min_all_val = stats["min_delay_all"]
-            max_all_val = stats["max_delay_all"]
-            ts_list = list(stats["packet_timestamps"])
-            min_sync_all_val = stats["min_delay_sync_all"]
-            max_sync_all_val = stats["max_delay_sync_all"]
-            smpcnt0_list = list(stats["smpcnt0_timestamps"])
-            misses_all = stats["misses_all"]
-            misses_events = list(stats["misses_events"])
         window = config.get("window", 10)
         now = time.time()
-        delays_win = [ts_list[i + 1] - ts_list[i] for i in range(len(ts_list) - 1)]
-        min_win = min(delays_win) * 1e6 if delays_win else None
-        max_win = max(delays_win) * 1e6 if delays_win else None
-        min_all = min_all_val * 1e6 if min_all_val != float("inf") else None
-        max_all = max_all_val * 1e6 if max_all_val > 0 else None
-        delays_sync_win = [t - math.floor(t) for t in smpcnt0_list]
-        min_sync_win = min(delays_sync_win) * 1e6 if delays_sync_win else None
-        max_sync_win = max(delays_sync_win) * 1e6 if delays_sync_win else None
-        min_sync_all = min_sync_all_val * 1e6 if min_sync_all_val != float("inf") else None
-        max_sync_all = max_sync_all_val * 1e6 if max_sync_all_val > 0 else None
-        misses_win = sum(g for t, g in misses_events if t >= now - window)
-
+        with stats_lock:
+            out["delay_all"] = _span_us([stats["delay"]])
+            out["sync_all"] = _span_us([stats["sync"]])
+            out["misses_all"] = stats["misses_all"]
+            recent = [entry[1:] for entry in stats["seconds"] if entry[0] >= now - window]
         out["window"] = window
-        out["delay_all"] = f"min={min_all:.2f} max={max_all:.2f}" if min_all is not None else "-"
-        out["delay_win"] = f"min={min_win:.2f} max={max_win:.2f}" if min_win is not None else "-"
-        out["sync_all"] = f"min={min_sync_all:.2f} max={max_sync_all:.2f}" if min_sync_all is not None else "-"
-        out["sync_win"] = f"min={min_sync_win:.2f} max={max_sync_win:.2f}" if min_sync_win is not None else "-"
-        out["misses_all"] = misses_all
-        out["misses_win"] = misses_win
+        out["delay_win"] = _span_us([delay for delay, _, _ in recent])
+        out["sync_win"] = _span_us([sync for _, sync, _ in recent])
+        out["misses_win"] = sum(misses for _, _, misses in recent)
 
-        scale_pct = config.get("scale", 100)
         if len(buf) >= SMP_PER_CYCLE:
             u_mags, u_phases = [], []
             for idx in [6, 7, 8]:
@@ -286,11 +198,8 @@ def compute_display_data(
                 i_phases.append(ph)
             phase_ref = u_phases[0]
             u_arrows = [(u_mags[i], u_phases[i] - phase_ref) for i in range(3)]
-            i_arrows = [
-                (i_mags[i], (u_phases[i] - phase_ref) + (i_phases[i] - u_phases[i]))
-                for i in range(3)
-            ]
-            phase_shifts_deg = [math.degrees(i_phases[i] - u_phases[i]) for i in range(3)]
+            i_arrows = [(i_mags[i], i_phases[i] - phase_ref) for i in range(3)]
+            phase_shifts_deg = [_wrap_deg(math.degrees(i_phases[i] - u_phases[i])) for i in range(3)]
             out["u_arrows"] = [[p[0], p[1]] for p in u_arrows]
             out["i_arrows"] = [[p[0], p[1]] for p in i_arrows]
             out["u_mags"] = u_mags
@@ -319,16 +228,7 @@ def compute_display_data(
 def _reset_stats_for_new_svid(stats: dict, stats_lock: threading.Lock) -> None:
     """Reset the statistics when the svID changes."""
     with stats_lock:
-        stats["min_delay_all"] = float("inf")
-        stats["max_delay_all"] = 0.0
-        stats["last_pkt_time"] = None
-        stats["packet_timestamps"].clear()
-        stats["min_delay_sync_all"] = float("inf")
-        stats["max_delay_sync_all"] = 0.0
-        stats["smpcnt0_timestamps"].clear()
-        stats["misses_all"] = 0
-        stats["misses_events"].clear()
-        stats["last_smpcnt"] = None
+        stats.update(_svid_stats())
 
 
 class CaptureManager:
@@ -353,59 +253,72 @@ class CaptureManager:
         self.config = config
         self.seen_svids = seen_svids
         self.seen_svids_lock = seen_svids_lock
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._unsubscribe: Callable[[], None] | None = None
         self._lock = threading.Lock()
 
     def is_running(self) -> bool:
-        t = self._thread
-        return t is not None and t.is_alive()
+        return self._unsubscribe is not None
 
     def start(self) -> dict:
+        from processbus_capture import ProcessbusCapture
+
         with self._lock:
             if self.is_running():
                 return {"running": True, "started": False}
-            self._stop_event.clear()
             with self.stats_lock:
                 for counter in ("capture_packets", "sv_packets", "asdu_seen", "parse_errors", "capture_loop_errors"):
                     self.stats[counter] = 0
                 self.stats["last_error"] = None
                 self.stats["last_error_at"] = None
-            self._thread = threading.Thread(target=self._run, daemon=True)
-            self._thread.start()
+            try:
+                # SV from the shared process bus capture (one socket with GOOSE)
+                self._unsubscribe = ProcessbusCapture.get(self.interface).subscribe_sv(self._on_sv)
+            except RuntimeError as exc:
+                self._error(str(exc))
+                log.error(f"[capture] {exc}")
+                return {"running": False, "started": False, "error": str(exc)}
+            with self.stats_lock:
+                self.stats["capture_running"] = True
+            log.info(f"[capture] SV from the shared capture on {self.interface}")
             return {"running": True, "started": True}
 
     def stop(self) -> dict:
         with self._lock:
-            if not self.is_running():
-                with self.stats_lock:
-                    self.stats["capture_running"] = False
+            unsubscribe, self._unsubscribe = self._unsubscribe, None
+            if unsubscribe is not None:
+                unsubscribe()
+            with self.stats_lock:
+                self.stats["capture_running"] = False
+            if unsubscribe is None:
                 return {"running": False, "stopped": False}
-            self._stop_event.set()
-            t = self._thread
-        if t:
-            t.join(timeout=5.0)
-        with self._lock:
-            self._thread = None
-        with self.stats_lock:
-            self.stats["capture_running"] = False
-        with self.seen_svids_lock:
-            self.seen_svids.clear()
-        _KNOWN_STREAMS.clear()
-        return {"running": False, "stopped": True}
+            with self.seen_svids_lock:
+                self.seen_svids.clear()
+            _KNOWN_STREAMS.clear()
+            return {"running": False, "stopped": True}
 
-    def _run(self) -> None:
-        capture_loop_multiplexed(
-            self.interface,
-            self.samples,
-            self.samples_lock,
-            self.stats,
-            self.stats_lock,
-            self.config,
-            self.seen_svids,
-            self.seen_svids_lock,
-            self._stop_event,
-        )
+    def _error(self, text: str) -> None:
+        with self.stats_lock:
+            self.stats["capture_loop_errors"] += 1
+            self.stats["last_error"] = text
+            self.stats["last_error_at"] = time.time()
+
+    def _on_sv(self, _header: object, raw: bytes, ts_rx: float) -> None:
+        if self._unsubscribe is None:  # a frame queued before the stop
+            return
+        with self.stats_lock:
+            self.stats["capture_packets"] += 1
+            self.stats["capture_heartbeat"] = time.time()
+        try:
+            process_sv_frame(raw, ts_rx, self.samples, self.samples_lock, self.stats, self.stats_lock, self.config,
+                             self.seen_svids, self.seen_svids_lock)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            self._error(err)
+            log.exception(f"[capture] SV error ({self.interface}): {err}")
+
+
+# Display settings the page may change, with their bounds. Seconds, both.
+_CONFIG_RANGES = {"interval": (0.1, 3600.0), "window": (1.0, WINDOW_MAX_S)}
 
 
 def create_flask_app(
@@ -454,21 +367,28 @@ def create_flask_app(
 
     @app.route("/api/config", methods=["POST"])
     def api_config_post():
-        j = request.get_json() or {}
-        for k in ("interval", "window", "scale", "aspect"):
-            if k in j:
-                v = float(j[k])
-                if k in ("interval", "window") and v > 0:
-                    config[k] = max(0.1 if k == "interval" else 1, v)
-                elif k == "scale" and 10 <= v <= 500:
-                    config[k] = v
-                elif k == "aspect" and 1 <= v <= 4:
-                    config[k] = v
+        j = request.get_json(silent=True)
+        if not isinstance(j, dict):
+            return jsonify({"error": "a JSON object is expected (Content-Type: application/json)"}), 400
+        changes = {}
+        for k, (low, high) in _CONFIG_RANGES.items():
+            if k not in j:
+                continue
+            try:
+                value = float(j[k])
+            except (TypeError, ValueError):
+                value = math.nan
+            if not low <= value <= high:
+                return jsonify({"error": f"{k} must be between {low:g} and {high:g}"}), 400
+            changes[k] = value
+        config.update(changes)
         return jsonify(dict(config))
 
     @app.route("/api/svid", methods=["POST"])
     def api_svid_post():
-        j = request.get_json() or {}
+        j = request.get_json(silent=True)
+        if not isinstance(j, dict):
+            return jsonify({"error": "a JSON object is expected (Content-Type: application/json)"}), 400
         new_svid = j.get("svid")
         if new_svid is not None and not isinstance(new_svid, str):
             new_svid = str(new_svid) if new_svid else None
@@ -533,6 +453,8 @@ def process_sv_frame(
         return
     asdus = _channels(decoded[1])
     svids = frozenset(a.sv_id for a in decoded[1].asdus)
+    if len(_KNOWN_STREAMS) >= MAX_KNOWN_STREAMS:  # addresses that change all the time
+        _KNOWN_STREAMS.clear()
     _KNOWN_STREAMS[key] = (svids, len(asdus), now + STREAM_REFRESH_S)
     with stats_lock:
         stats["sv_packets"] += 1
@@ -548,40 +470,30 @@ def process_sv_frame(
         return
 
     with stats_lock:
+        seconds = stats["seconds"]
+        if not seconds or seconds[-1][0] != int(ts_sec):
+            seconds.append([int(ts_sec), None, None, 0])
+            while seconds[0][0] < ts_sec - config.get("window", 10) - 1:
+                seconds.popleft()
+        current = seconds[-1]
         if stats["last_pkt_time"] is not None:
             delay = ts_sec - stats["last_pkt_time"]
-            stats["min_delay_all"] = min(stats["min_delay_all"], delay)
-            stats["max_delay_all"] = max(stats["max_delay_all"], delay)
+            stats["delay"] = _widen(stats["delay"], delay)
+            current[1] = _widen(current[1], delay)
         stats["last_pkt_time"] = ts_sec
-        stats["packet_timestamps"].append(ts_sec)
-        window_sec = config.get("window", 10)
-        while stats["packet_timestamps"] and stats["packet_timestamps"][0] < ts_sec - window_sec:
-            stats["packet_timestamps"].popleft()
+        for _svid, smp_cnt, _vals in asdus:
+            last, stats["last_smpcnt"] = stats["last_smpcnt"], smp_cnt
+            if last is not None and smp_cnt != last:
+                gap = smp_cnt - last - 1 if smp_cnt > last else (SMP_MOD - last - 1) + smp_cnt
+                stats["misses_all"] += gap
+                current[3] += gap
+            if smp_cnt == 0:
+                # From the nearest second: a frame may arrive just before it.
+                delay_sync = ts_sec - math.floor(ts_sec + 0.5)
+                stats["sync"] = _widen(stats["sync"], delay_sync)
+                current[2] = _widen(current[2], delay_sync)
 
-    for svid, smp_cnt, vals in asdus:
-        with stats_lock:
-            last = stats["last_smpcnt"]
-            if last is not None:
-                if smp_cnt == last:
-                    gap = 0
-                elif smp_cnt > last:
-                    gap = smp_cnt - last - 1
-                else:
-                    gap = (SMP_MOD - last - 1) + smp_cnt
-                if gap > 0:
-                    stats["misses_all"] += gap
-                    stats["misses_events"].append((ts_sec, gap))
-                    while stats["misses_events"] and stats["misses_events"][0][0] < ts_sec - config.get("window", 10):
-                        stats["misses_events"].popleft()
-            stats["last_smpcnt"] = smp_cnt
-        if smp_cnt == 0:
-            delay_sync = ts_sec - math.floor(ts_sec)
-            with stats_lock:
-                stats["min_delay_sync_all"] = min(stats["min_delay_sync_all"], delay_sync)
-                stats["max_delay_sync_all"] = max(stats["max_delay_sync_all"], delay_sync)
-                stats["smpcnt0_timestamps"].append(ts_sec)
-                while stats["smpcnt0_timestamps"] and stats["smpcnt0_timestamps"][0] < ts_sec - config.get("window", 10):
-                    stats["smpcnt0_timestamps"].popleft()
+    for _svid, smp_cnt, vals in asdus:
         ia = vals[0] / I_SCALE
         ib = vals[1] / I_SCALE
         ic = vals[2] / I_SCALE
@@ -597,87 +509,10 @@ def process_sv_frame(
                 samples[:] = samples[-SMP_PER_CYCLE * 2:]
 
 
-def capture_loop_multiplexed(
-    iface: str,
-    samples: list,
-    samples_lock: threading.Lock,
-    stats: dict,
-    stats_lock: threading.Lock,
-    config: dict,
-    seen_svids: set,
-    seen_svids_lock: threading.Lock,
-    stop_event: threading.Event,
-) -> None:
-    """SV from the shared process bus capture (one socket with GOOSE)."""
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from processbus_capture import ProcessbusCapture
-
-    with stats_lock:
-        stats["capture_running"] = True
-        stats["last_error"] = None
-        stats["last_error_at"] = None
-    log.info(
-        f"[capture] SV from the shared capture on {iface}"
-        + (f", svID={config.get('svid')}" if config.get("svid") else ""),
-    )
-
-    mux = ProcessbusCapture.get(iface)
-
-    def on_sv(_header: object, raw: bytes, ts_rx: float) -> None:
-        if stop_event.is_set():
-            return
-        with stats_lock:
-            stats["capture_packets"] += 1
-            stats["capture_heartbeat"] = time.time()
-        try:
-            process_sv_frame(
-                raw,
-                ts_rx,
-                samples,
-                samples_lock,
-                stats,
-                stats_lock,
-                config,
-                seen_svids,
-                seen_svids_lock,
-            )
-        except Exception as e:
-            err = f"{type(e).__name__}: {e}"
-            with stats_lock:
-                stats["parse_errors"] += 1
-                stats["capture_loop_errors"] += 1
-                stats["last_error"] = err
-                stats["last_error_at"] = time.time()
-            log.exception(f"[capture] SV error ({iface}): {err}")
-
-    try:
-        unsubscribe = mux.subscribe_sv(on_sv)
-    except RuntimeError as exc:
-        with stats_lock:
-            stats["capture_loop_errors"] += 1
-            stats["last_error"] = str(exc)
-            stats["last_error_at"] = time.time()
-            stats["capture_running"] = False
-        log.error(f"[capture] {exc}")
-        return
-
-    try:
-        while not stop_event.is_set():
-            stop_event.wait(0.2)
-    finally:
-        unsubscribe()
-        with stats_lock:
-            stats["capture_running"] = False
-
-
 def create_svview_app(
     interface: str,
     *,
     window: float | None = None,
-    scale: float | None = None,
-    aspect: float | None = None,
     svid: str | None = None,
 ) -> "Flask":
     """
@@ -686,15 +521,11 @@ def create_svview_app(
     uvicorn run (optional settings read from the environment).
     """
     window = float(window or os.environ.get("SVVIEW_WINDOW", "10"))
-    scale = float(scale if scale is not None else os.environ.get("SVVIEW_SCALE", "100"))
-    aspect = float(aspect if aspect is not None else os.environ.get("SVVIEW_ASPECT", str(24 / 10)))
     svid = svid if svid is not None else os.environ.get("SVVIEW_SVID") or None
 
     config = {
         "interval": 1.0,
-        "window": window,
-        "scale": scale,
-        "aspect": aspect,
+        "window": min(max(window, 1.0), WINDOW_MAX_S),
         "svid": svid,
     }
 
@@ -702,28 +533,7 @@ def create_svview_app(
     samples_lock = threading.Lock()
     seen_svids: set[str] = set()
     seen_svids_lock = threading.Lock()
-    stats = {
-        "min_delay_all": float("inf"),
-        "max_delay_all": 0.0,
-        "last_pkt_time": None,
-        "packet_timestamps": deque(maxlen=50000),
-        "min_delay_sync_all": float("inf"),
-        "max_delay_sync_all": 0.0,
-        "smpcnt0_timestamps": deque(maxlen=50000),
-        "misses_all": 0,
-        "misses_events": deque(maxlen=50000),  # (ts_sec, gap)
-        "last_smpcnt": None,
-        "capture_running": False,
-        "capture_mode": "shared",
-        "capture_heartbeat": None,
-        "capture_packets": 0,
-        "sv_packets": 0,
-        "asdu_seen": 0,
-        "parse_errors": 0,
-        "capture_loop_errors": 0,
-        "last_error": None,
-        "last_error_at": None,
-    }
+    stats = new_stats()
     stats_lock = threading.Lock()
 
     if not HAS_FLASK:

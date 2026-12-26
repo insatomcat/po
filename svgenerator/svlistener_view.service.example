@@ -7,26 +7,27 @@ After=network.target
 
 [Service]
 Type=simple
-User=svgenerator
-Group=svgenerator
-WorkingDirectory=/opt/svgenerator
+User=po
+Group=po
+# The repository
+WorkingDirectory=/opt/po
 
-# Capture and followed stream
-# Interface (required):
-# Environment=SVVIEW_INTERFACE=processbus
-# Optional svID (the page lets you pick one otherwise):
+# Interface to capture (required)
+Environment=SVVIEW_INTERFACE=processbus
+# Optional svID (the page lets you pick one otherwise), statistics window in seconds, port
 # Environment=SVVIEW_SVID=IED01_SV1
-# Optional window/scale/aspect/port
 # Environment=SVVIEW_WINDOW=10
-# Environment=SVVIEW_SCALE=100
-# Environment=SVVIEW_ASPECT=2.4
 # Environment=SVVIEW_PORT=7052
 
-ExecStart=/usr/bin/env uvicorn sv_listener_view:app --host 0.0.0.0 --port 7052
+ExecStart=/usr/bin/python3 svlistener_view/sv_listener_view.py
+
+# Raw capture without root
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
 
 Restart=always
 RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
-

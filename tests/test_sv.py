@@ -88,13 +88,7 @@ def test_parse_sv_frame_handles_vlan() -> None:
 
 
 def _stats() -> dict:
-    from collections import deque
-
-    return {
-        "parse_errors": 0, "sv_packets": 0, "asdu_seen": 0, "last_pkt_time": None, "packet_timestamps": deque(),
-        "misses_all": 0, "misses_events": deque(), "last_smpcnt": None, "min_delay_all": 1e9, "max_delay_all": 0,
-        "min_delay_sync_all": 1e9, "max_delay_sync_all": 0, "smpcnt0_timestamps": deque(),
-    }
+    return svl.new_stats()
 
 
 def _frame(svid: str, dst_last: int, smp_cnt: int = 1) -> bytes:
@@ -218,3 +212,93 @@ def test_sv_encoder_matches_rt_sender_layout() -> None:
     frame, pdu = sv.decode_sv_frame(raw)  # type: ignore[misc]
     assert pdu.asdus == asdus
     assert sv.decode_int32_samples(pdu.asdus[0].sample)[1] == (-500, 0x2000)
+
+
+# --- SV listener statistics ---------------------------------------------------
+
+
+def _follow(times_and_counts: list[tuple[float, int]], window: float = 10) -> tuple[dict, dict]:
+    import threading
+
+    svl._KNOWN_STREAMS.clear()
+    stats, config = _stats(), {"svid": "SV_1", "window": window}
+    lock = threading.Lock()
+    for ts, cnt in times_and_counts:
+        svl.process_sv_frame(_frame("SV_1", 1, cnt), ts, [], lock, stats, lock, config, set(), lock)
+    return stats, config
+
+
+def _display(stats: dict, config: dict, samples: list, monkeypatch: pytest.MonkeyPatch, now: float) -> dict:
+    import threading
+
+    monkeypatch.setattr(svl.time, "time", lambda: now)
+    return svl.compute_display_data(samples, stats, threading.Lock(), config, "SV_1")
+
+
+@pytest.mark.parametrize("lag_deg", [-20.0, 20.0, 170.0, -170.0, 0.0])
+def test_phase_shifts_are_the_shortest_way(monkeypatch: pytest.MonkeyPatch, lag_deg: float) -> None:
+    def sample(n: int) -> tuple[int, list[float]]:
+        angle = 2 * math.pi * n / 96
+        wave = [math.sin(angle - math.radians(120 * i)) for i in range(3)]
+        lagging = [math.sin(angle - math.radians(120 * i + lag_deg)) for i in range(3)]
+        return n, [*lagging, 0.0, 0.0, 0.0, *wave]
+
+    data = _display(_stats(), {"window": 10}, [sample(n) for n in range(96)], monkeypatch, 1000.0)
+    assert data["phase_shifts"] == pytest.approx([-lag_deg] * 3)
+
+
+def test_statistics_over_the_whole_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 100 frames per second for a minute, one of them late and two samples lost at the 5th second.
+    counts = [(1000.0 + n / 100, n % 4800) for n in range(6000)]
+    counts[500] = (counts[500][0] + 0.004, counts[500][1])
+    counts = [c for i, c in enumerate(counts) if i not in (510, 511)]
+    stats, config = _follow(counts, window=60)
+    assert len(stats["seconds"]) == 60
+    data = _display(stats, config, [(0, [0.0] * 9)], monkeypatch, 1060.0)
+    assert data["delay_win"] == data["delay_all"] == "min=6000.00 max=30000.00"
+    assert (data["misses_all"], data["misses_win"]) == (2, 2)
+    assert _display(stats, {"window": 10}, [(0, [0.0] * 9)], monkeypatch, 1060.0)["misses_win"] == 0
+
+
+def test_smpcnt_zero_just_before_the_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    stats, config = _follow([(1000.0 - 0.000002, 0), (1001.0 + 0.000004, 0)])
+    data = _display(stats, config, [(0, [0.0] * 9)], monkeypatch, 1001.5)
+    assert data["sync_all"] == data["sync_win"] == "min=-2.00 max=4.00"
+
+
+def test_listener_settings_are_checked() -> None:
+    pytest.importorskip("flask")
+    app = svl.create_svview_app("lo")
+    client = app.test_client()
+    assert client.post("/api/config", json={"window": 60}).get_json()["window"] == 60
+    for body in ({"window": "abc"}, {"window": 0}, {"interval": None}, [1], "x"):
+        assert client.post("/api/config", json=body).status_code == 400
+    assert client.post("/api/svid", data="{", content_type="application/json").status_code == 400
+    assert client.get("/api/config").get_json() == {"interval": 1.0, "window": 60.0, "svid": None}
+
+
+def test_capture_starts_and_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("flask")
+    import processbus_capture
+
+    subscribers: list = []
+
+    class Bus:
+        def subscribe_sv(self, callback):  # type: ignore[no-untyped-def]
+            if len(subscribers) >= 1:
+                raise RuntimeError("no interface")
+            subscribers.append(callback)
+            return lambda: subscribers.remove(callback)
+
+    monkeypatch.setattr(processbus_capture.ProcessbusCapture, "get", classmethod(lambda _cls, _iface: Bus()))
+    client = svl.create_svview_app("lo", svid="SV_1").test_client()
+    for _ in range(3):
+        assert client.post("/api/capture/start").get_json() == {"running": True, "started": True}
+        assert client.post("/api/capture/start").get_json() == {"running": True, "started": False}
+        subscribers[0](None, _frame("SV_1", 1), 1000.0)
+        data = client.get("/api/data").get_json()
+        assert data["svids"] == ["SV_1"] and data["debug"]["sv_packets"] == 1 and data["debug"]["capture_running"]
+        assert client.post("/api/capture/stop").get_json() == {"running": False, "stopped": True}
+        assert subscribers == []
+    subscribers.append(None)
+    assert client.post("/api/capture/start").get_json()["error"] == "no interface"

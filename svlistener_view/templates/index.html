@@ -99,13 +99,18 @@ SPDX-License-Identifier: Apache-2.0
     </div>
   </div>
   <div id="root">
-    <div class="panel"><p class="status waiting">Chargement...</p></div>
+    <div class="panel"><p class="status waiting">Loading...</p></div>
   </div>
 
   <script>
     const API = '/api';
     let refreshTimer = null;
     let configCache = {};
+
+    // svIDs come from the network: escaped wherever they are shown.
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+    }
 
     async function fetchJson(path) {
       const r = await fetch(API + path);
@@ -243,7 +248,7 @@ SPDX-License-Identifier: Apache-2.0
             <h2>svIDs seen</h2>
             ${data.svids && data.svids.length ? `
               <ul class="svids-list" id="svids-list-clickable">
-                ${data.svids.map(s => '<li data-svid="' + s.replace(/"/g, '&quot;') + '">' + s + '</li>').join('')}
+                ${data.svids.map(s => '<li data-svid="' + escapeHtml(s) + '">' + escapeHtml(s) + '</li>').join('')}
               </ul>
               <p class="status">Click an svID to show it.</p>
             ` : '<p class="status waiting">No svID yet.</p>'}
@@ -386,7 +391,7 @@ SPDX-License-Identifier: Apache-2.0
         const list = document.getElementById('modal-svids');
         const current = data.svid;
         list.innerHTML = svids.length ? svids.map(s =>
-          `<li class="${s === current ? 'selected' : ''}" data-svid="${s.replace(/"/g, '&quot;')}">${s}</li>`
+          `<li class="${s === current ? 'selected' : ''}" data-svid="${escapeHtml(s)}">${escapeHtml(s)}</li>`
         ).join('') : '<li style="cursor:default;color:var(--muted)">No svID seen</li>';
         list.querySelectorAll('li[data-svid]').forEach(li => {
           li.addEventListener('click', async () => {
@@ -412,7 +417,7 @@ SPDX-License-Identifier: Apache-2.0
           render(data);
         }
       } catch (e) {
-        document.getElementById('root').innerHTML = `<div class="panel"><p class="status waiting">Erreur: ${e.message}</p></div>`;
+        document.getElementById('root').innerHTML = `<div class="panel"><p class="status waiting">Error: ${escapeHtml(e.message)}</p></div>`;
       }
     }
 
