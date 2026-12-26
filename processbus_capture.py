@@ -14,7 +14,7 @@ import queue
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 import sys
 
 log = logging.getLogger(__name__)
@@ -26,6 +26,8 @@ CAPTURE_TIMEOUT_S = 0.05
 CAPTURE_BUFFER_BYTES = 4 * 1024 * 1024
 SV_QUEUE_MAX = 20_000
 GOOSE_QUEUE_MAX = 20_000
+# Kernel counters are read once per this many seconds of traffic (a system call each time).
+KERNEL_STATS_INTERVAL_S = 0.5
 
 GooseHandler = Callable[[float, bytes], None]
 SvHandler = Callable[[object, bytes, float], None]
@@ -130,8 +132,9 @@ class ProcessbusCapture:
         self._cap: Optional[object] = None
         self._bpf_generation = 0
         self._applied_bpf_gen = -1
-        self._sv_queue: queue.Queue[Tuple[object, bytes, float]] = queue.Queue(maxsize=SV_QUEUE_MAX)
-        self._goose_queue: queue.Queue[Tuple[bytes, float]] = queue.Queue(maxsize=GOOSE_QUEUE_MAX)
+        # SimpleQueue: a tenth of the cost of queue.Queue per frame. Its size is bounded by the capture thread.
+        self._sv_queue: queue.SimpleQueue[Tuple[bytes, float]] = queue.SimpleQueue()
+        self._goose_queue: queue.SimpleQueue[Tuple[bytes, float]] = queue.SimpleQueue()
         self._goose_ring: Optional[object] = None
 
     def enable_goose_ring(self, window_s: float = 4.0) -> None:
@@ -167,13 +170,13 @@ class ProcessbusCapture:
         return s
 
     def stats(self) -> Dict[str, object]:
-        """Counters updated by the capture thread (no cap.stats() call here)."""
+        """Counters updated by the capture thread, their only writer (no cap.stats() call here)."""
         with self._stats_lock:
             s = self._stats
             with self._lock:
                 goose_n = len(self._goose_handlers)
                 sv_on = self._sv_sub is not None
-                running = self._thread is not None and self._thread.is_alive()
+                running = self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
             return {
                 "processbus_goose": True,
                 "iface": self.iface,
@@ -243,35 +246,40 @@ class ProcessbusCapture:
         return bool(self._goose_handlers), self._sv_sub is not None
 
     def _ensure_thread_locked(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+        """A capture thread that will go on: one already told to stop does not count.
+
+        Each thread has its own stop event. The one of the previous subscribers can take
+        CAPTURE_TIMEOUT_S to end; it closes its own socket and leaves the new one alone.
+        """
+        if self._thread is not None and self._thread.is_alive() and not self._stop.is_set():
             return
-        self._stop.clear()
+        self._stop = threading.Event()
+        self._cap = None  # the previous thread closes it
         self._thread = threading.Thread(
             target=self._capture_loop,
+            args=(self._stop,),
             daemon=True,
             name=f"processbus-capture-{self.iface}",
         )
         self._thread.start()
 
     def _ensure_sv_worker_locked(self) -> None:
-        if self._sv_worker is not None and self._sv_worker.is_alive():
-            return
-        self._sv_worker = threading.Thread(
-            target=self._sv_worker_loop,
-            daemon=True,
-            name=f"processbus-sv-worker-{self.iface}",
-        )
-        self._sv_worker.start()
+        if self._sv_worker is None:
+            self._sv_worker = threading.Thread(
+                target=self._sv_worker_loop,
+                daemon=True,
+                name=f"processbus-sv-worker-{self.iface}",
+            )
+            self._sv_worker.start()
 
     def _ensure_goose_worker_locked(self) -> None:
-        if self._goose_worker is not None and self._goose_worker.is_alive():
-            return
-        self._goose_worker = threading.Thread(
-            target=self._goose_worker_loop,
-            daemon=True,
-            name=f"processbus-goose-worker-{self.iface}",
-        )
-        self._goose_worker.start()
+        if self._goose_worker is None:
+            self._goose_worker = threading.Thread(
+                target=self._goose_worker_loop,
+                daemon=True,
+                name=f"processbus-goose-worker-{self.iface}",
+            )
+            self._goose_worker.start()
 
     def _maybe_stop_locked(self) -> None:
         if self._has_consumers_locked():
@@ -292,9 +300,11 @@ class ProcessbusCapture:
             self._apply_bpf_if_needed(cap)
 
     def _apply_bpf_if_needed(self, cap: object) -> None:
+        if self._bpf_generation == self._applied_bpf_gen:
+            return  # the case of every frame but a few: no lock
         with self._lock:
             gen = self._bpf_generation
-            if gen == self._applied_bpf_gen:
+            if gen == self._applied_bpf_gen or cap is not self._cap:
                 return
             goose, sv = self._modes_locked()
         try:
@@ -306,6 +316,8 @@ class ProcessbusCapture:
             log.error(f"[processbus] filter {self.iface}: {exc}")
             return
         with self._lock:
+            if cap is not self._cap:
+                return  # replaced meanwhile by the socket of a new capture thread
             self._applied_bpf_gen = gen
         with self._stats_lock:
             self._stats.bpf_mode = ethertypes_for_modes(goose=goose, sv=sv)[1]
@@ -313,11 +325,8 @@ class ProcessbusCapture:
 
     def _goose_worker_loop(self) -> None:
         """GOOSE ring buffer and handlers, off the capture thread (so SV is never held up)."""
-        while not self._stop.is_set() or not self._goose_queue.empty():
-            try:
-                raw, ts_rx = self._goose_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
+        while True:
+            raw, ts_rx = self._goose_queue.get()
             with self._lock:
                 handlers = list(self._goose_handlers.values())
                 ring = self._goose_ring
@@ -332,103 +341,98 @@ class ProcessbusCapture:
                 except Exception:
                     log.exception("[processbus] GOOSE handler")
 
-    def _enqueue_goose(self, raw: bytes, ts_rx: float) -> None:
-        try:
-            self._goose_queue.put_nowait((raw, ts_rx))
-        except queue.Full:
-            with self._stats_lock:
-                self._stats.goose_queue_drops += 1
-
     def _sv_worker_loop(self) -> None:
-        while not self._stop.is_set() or not self._sv_queue.empty():
-            try:
-                header, raw, ts_rx = self._sv_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            with self._lock:
-                sv = self._sv_sub
+        while True:
+            raw, ts_rx = self._sv_queue.get()
+            sv = self._sv_sub
             if sv is None:
                 continue
             try:
-                sv.handler(header, raw, ts_rx)
+                sv.handler(None, raw, ts_rx)
             except Exception:
                 log.exception("[processbus] SV handler")
 
-    def _enqueue_sv(self, header: object, raw: bytes, ts_rx: float) -> None:
+    def _open_capture(self, stop: threading.Event) -> Optional[_Capture]:
+        """The capture socket, or None when it cannot be opened (the error is in the stats)."""
         try:
-            self._sv_queue.put_nowait((header, raw, ts_rx))
-        except queue.Full:
+            cap = _Capture(self.iface)
+        except Exception as exc:
             with self._stats_lock:
-                self._stats.sv_queue_drops += 1
+                self._stats.loop_errors += 1
+                self._stats.last_error = f"capture: {exc}"
+            return None
+        with self._lock:
+            if stop.is_set():
+                cap.close()
+                return None
+            self._cap = cap
+            self._applied_bpf_gen = -1
+        self._apply_bpf_if_needed(cap)
+        with self._stats_lock:
+            self._stats.last_error = None
+        log.info(f"[processbus] capture {self.iface}")
+        return cap
 
-    def _capture_loop(self) -> None:
-        cap = None
-        while not self._stop.is_set():
-            with self._lock:
-                if not self._has_consumers_locked():
-                    break
+    def _close_capture(self, cap: _Capture) -> None:
+        with self._lock:
+            if self._cap is cap:
+                self._cap = None
+        cap.close()
 
+    def _capture_loop(self, stop: threading.Event) -> None:
+        """Read the frames and hand them to the workers; ~16,800 per second on a process bus.
+
+        Nothing here takes a lock per frame: this thread is the only writer of the packet
+        counters, and the subscriber is read once (a reference, atomic).
+        """
+        stats = self._stats
+        goose_put, goose_size = self._goose_queue.put, self._goose_queue.qsize
+        sv_put, sv_size = self._sv_queue.put, self._sv_queue.qsize
+        cap: Optional[_Capture] = None
+        kernel_stats_at = 0.0
+        while True:
             if cap is None:
-                try:
-                    cap = _Capture(self.iface)
-                    with self._lock:
-                        self._cap = cap
-                        self._applied_bpf_gen = -1
-                    self._apply_bpf_if_needed(cap)
-                    with self._stats_lock:
-                        self._stats.last_error = None
-                    log.info(f"[processbus] capture {self.iface}")
-                except Exception as exc:
-                    with self._stats_lock:
-                        self._stats.loop_errors += 1
-                        self._stats.last_error = f"capture: {exc}"
-                    if self._stop.wait(1.0):
-                        break
+                if stop.is_set():
+                    return
+                cap = self._open_capture(stop)
+                if cap is None:
+                    stop.wait(1.0)
                     continue
 
             self._apply_bpf_if_needed(cap)
-
             try:
                 got = cap.next()
             except Exception as exc:
                 with self._stats_lock:
-                    self._stats.loop_errors += 1
-                    self._stats.last_error = str(exc)
-                with self._lock:
-                    self._cap = None
-                cap.close()
+                    stats.loop_errors += 1
+                    stats.last_error = str(exc)
+                self._close_capture(cap)
                 cap = None
-                if self._stop.wait(0.2):
-                    break
+                stop.wait(0.2)
                 continue
-
+            if stop.is_set():
+                break  # the socket of a new thread may deliver this frame too
             if got is None:
+                self._poll_kernel_stats(cap)
                 continue
-            if self._stop.is_set():
-                break
 
             ts_rx, raw = got
-            etype = frame_ethertype(raw)
-
-            with self._stats_lock:
-                self._stats.packets += 1
-                n = self._stats.packets
-            if n % 50 == 0:
+            stats.packets += 1
+            if abs(ts_rx - kernel_stats_at) >= KERNEL_STATS_INTERVAL_S:
+                kernel_stats_at = ts_rx
                 self._poll_kernel_stats(cap)
-
-            with self._lock:
-                sv_active = self._sv_sub is not None
-
+            etype = frame_ethertype(raw)
             if etype == GOOSE_ETHERTYPE:
-                with self._stats_lock:
-                    self._stats.goose_packets += 1
-                self._enqueue_goose(raw, ts_rx)
-            elif etype == SV_ETHERTYPE and sv_active:
-                with self._stats_lock:
-                    self._stats.sv_packets += 1
-                self._enqueue_sv(None, raw, ts_rx)
+                stats.goose_packets += 1
+                if goose_size() < GOOSE_QUEUE_MAX:
+                    goose_put((raw, ts_rx))
+                else:
+                    stats.goose_queue_drops += 1
+            elif etype == SV_ETHERTYPE and self._sv_sub is not None:
+                stats.sv_packets += 1
+                if sv_size() < SV_QUEUE_MAX:
+                    sv_put((raw, ts_rx))
+                else:
+                    stats.sv_queue_drops += 1
 
-        with self._lock:
-            self._cap = None
-        if cap is not None:
-            cap.close()
+        self._close_capture(cap)
