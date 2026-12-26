@@ -91,7 +91,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_get(args: argparse.Namespace) -> int:
     base = args.api_url.rstrip("/")
-    url = _api_base(base, f"/subscriptions/{urllib.parse.quote(args.id)}", getattr(args, "unified", True))
+    url = _api_base(base, f"/subscriptions/{urllib.parse.quote(args.id, safe='')}", getattr(args, "unified", True))
     status, body = _http_request("GET", url)
     if status == 0:
         return 1
@@ -129,8 +129,10 @@ def cmd_create(args: argparse.Namespace) -> int:
         payload["rcb_list"] = args.rcb_list
     if args.triggers:
         payload["triggers"] = args.triggers
-    if args.integrity_ms:
+    if args.integrity_ms is not None:
         payload["integrity_ms"] = args.integrity_ms
+    if args.first_instance is not None:
+        payload["first_instance"] = args.first_instance
     if args.debug is not None:
         payload["debug"] = args.debug
     status, body = _http_request("POST", url, json_body=payload)
@@ -151,13 +153,13 @@ def cmd_create(args: argparse.Namespace) -> int:
 
 def cmd_update(args: argparse.Namespace) -> int:
     base = args.api_url.rstrip("/")
-    url = _api_base(base, f"/subscriptions/{urllib.parse.quote(args.id)}", getattr(args, "unified", True))
+    url = _api_base(base, f"/subscriptions/{urllib.parse.quote(args.id, safe='')}", getattr(args, "unified", True))
     payload: Dict[str, Any] = {}
     if args.ied_host:
         payload["ied_host"] = args.ied_host
     if args.ied_port is not None:
         payload["ied_port"] = args.ied_port
-    if args.domain:
+    if args.domain is not None:
         payload["domain"] = args.domain
     if args.scl is not None:
         payload["scl"] = args.scl
@@ -169,10 +171,12 @@ def cmd_update(args: argparse.Namespace) -> int:
         payload["triggers"] = args.triggers
     if args.integrity_ms is not None:
         payload["integrity_ms"] = args.integrity_ms
+    if args.first_instance is not None:
+        payload["first_instance"] = args.first_instance
     if args.debug is not None:
         payload["debug"] = args.debug
     if not payload:
-        print("Nothing to update (use --ied-host/--ied-port/--domain/--scl/--rcb-filter/--rcb-list/--triggers/--integrity-ms/--debug/--no-debug).")
+        print("Nothing to update (use --ied-host/--ied-port/--domain/--scl/--rcb-filter/--rcb-list/--triggers/--integrity-ms/--first-instance/--debug/--no-debug).")
         return 1
     status, body = _http_request("PUT", url, json_body=payload)
     if status == 0:
@@ -195,7 +199,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def cmd_delete(args: argparse.Namespace) -> int:
     base = args.api_url.rstrip("/")
-    url = _api_base(base, f"/subscriptions/{urllib.parse.quote(args.id)}", getattr(args, "unified", True))
+    url = _api_base(base, f"/subscriptions/{urllib.parse.quote(args.id, safe='')}", getattr(args, "unified", True))
     status, body = _http_request("DELETE", url)
     if status == 0:
         return 1
@@ -265,7 +269,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--rcb-filter", help='Blocks to subscribe to, e.g. "CB_LDPX_*, CB_LDADD_*" (default: all).')
     p_create.add_argument("--rcb-list", help="File listing the RCBs (older than --rcb-filter).")
     p_create.add_argument("--triggers", help="Trigger options: dchg,qchg,dupd,integrity,gi (default integrity,gi).")
-    p_create.add_argument("--integrity-ms", type=int, help="Integrity period in ms (default 2000).")
+    p_create.add_argument("--integrity-ms", type=int, help="Integrity period in ms (default 2000, 0 for none).")
+    p_create.add_argument("--first-instance", type=int,
+                          help="Lowest RCB instance to take, 1-99 (default 1); lower ones stay free for other clients.")
     dbg = p_create.add_mutually_exclusive_group()
     dbg.add_argument("--debug", dest="debug", action="store_true", help="Enable debug output (reports in the log).")
     dbg.add_argument("--no-debug", dest="debug", action="store_false", help="Disable debug output.")
@@ -276,12 +282,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("id", help="Id of the subscription to change.")
     p_update.add_argument("--ied-host", help="New IED address or host name.")
     p_update.add_argument("--ied-port", type=int, help="New MMS port.")
-    p_update.add_argument("--domain", help="New MMS domain (logical device).")
+    p_update.add_argument("--domain", help="New MMS domain (logical device), empty string for all.")
     p_update.add_argument("--scl", help="New SCL/ICD file (empty string to drop it).")
     p_update.add_argument("--rcb-filter", help='New block filter ("" for every block).')
     p_update.add_argument("--rcb-list", help="New RCB list file (empty string to drop it).")
     p_update.add_argument("--triggers", help="Trigger options: dchg,qchg,dupd,integrity,gi.")
-    p_update.add_argument("--integrity-ms", type=int, help="Integrity period in ms.")
+    p_update.add_argument("--integrity-ms", type=int, help="Integrity period in ms (0 for none).")
+    p_update.add_argument("--first-instance", type=int, help="Lowest RCB instance to take, 1-99.")
     dbg2 = p_update.add_mutually_exclusive_group()
     dbg2.add_argument("--debug", dest="debug", action="store_true", help="Enable debug output (reports in the log).")
     dbg2.add_argument("--no-debug", dest="debug", action="store_false", help="Disable debug output.")

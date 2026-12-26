@@ -15,11 +15,13 @@ import logging
 import os
 import sys
 import threading
+import time
 
 LOG_MAX = 500
 FORMAT = "%(levelname)s %(name)s: %(message)s"
 
 LOG_LINES: list[tuple[int, str]] = []  # (seq, line), seq increasing
+LOG_BOOT = f"{time.time_ns():x}"  # the seq numbers start again with each process
 LOG_LOCK = threading.Lock()
 LOG_CONDITION = threading.Condition(LOG_LOCK)
 _next_seq = 0

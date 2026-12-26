@@ -11,48 +11,28 @@ from __future__ import annotations
 import json
 import socket
 import threading
-import time
-from collections.abc import Callable, Iterator
-from datetime import datetime, timezone
+from collections.abc import Callable
 from typing import Optional
 
-import pytest
 from conftest import DATA_DIR
 
 from open61850 import ber
 from open61850.data import (
     decode_data_sequence,
-    BitStringData,
-    BoolData,
     IECData,
     IntData,
     OctetStringData,
     StructureData,
-    TimestampData,
     UIntData,
     VisibleStringData,
     encode_data,
 )
 from open61850.mms import (
-    OBJECT_CLASS_DOMAIN,
-    DataAccessError,
-    InformationReport,
-    MmsClient,
-    MmsConnectionError,
-    MmsReject,
-    MmsTimeout,
     ObjectName,
-    OptFlds,
-    ReasonCode,
-    ServiceError,
-    TrgOps,
     association,
-    decode_report,
     pdu,
-    rcb,
     transport,
 )
-from open61850.mms.report import ReportDecodeError, bits_of, bitstring_of
 
 ASSOCIATION = json.loads((DATA_DIR / "association_responses.json").read_text())
 CAPTURE = json.loads((DATA_DIR / "iedscout_reports_control.json").read_text())

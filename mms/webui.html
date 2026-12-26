@@ -184,15 +184,20 @@ SPDX-License-Identifier: Apache-2.0
   <script>
     const api = ''; // same origin
 
+    async function errorText(r) {
+      const data = await r.json().catch(() => null);
+      return (data && data.error) || (r.status + ' ' + r.statusText);
+    }
+
     async function subs() {
       const r = await fetch(api + '/subscriptions');
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      if (!r.ok) throw new Error(await errorText(r));
       return r.json();
     }
 
     async function recents() {
       const r = await fetch(api + '/recents');
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      if (!r.ok) throw new Error(await errorText(r));
       return r.json();
     }
 
@@ -202,7 +207,7 @@ SPDX-License-Identifier: Apache-2.0
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      if (!r.ok) throw new Error(await errorText(r));
     }
 
     async function setDebug(id, debug) {
@@ -211,18 +216,18 @@ SPDX-License-Identifier: Apache-2.0
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ debug })
       });
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      if (!r.ok) throw new Error(await errorText(r));
     }
 
     async function del(id) {
       const r = await fetch(api + '/subscriptions/' + encodeURIComponent(id), { method: 'DELETE' });
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      if (!r.ok) throw new Error(await errorText(r));
     }
 
     async function purgeAll() {
       if (!confirm('Delete every subscription?')) return;
       const r = await fetch(api + '/subscriptions', { method: 'DELETE' });
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      if (!r.ok) throw new Error(await errorText(r));
     }
 
     function detailsHtml(s) {
@@ -232,11 +237,12 @@ SPDX-License-Identifier: Apache-2.0
         : '<span style="color:var(--muted)">(loading, or subscription stopped)</span>';
       const errBlock = s.last_error ? `<dt>Last error</dt><dd class="error-msg">${escapeHtml(s.last_error)}</dd>` : '';
       return `<dl class="details-grid">
+        ${s.connected == null ? '' : `<dt>Connection</dt><dd>${s.connected ? 'connected' : 'not connected'}</dd>`}
         <dt>IED</dt><dd>${escapeHtml(s.ied_host)}:${s.ied_port}</dd>
-        <dt>Domaine</dt><dd>${escapeHtml(s.domain)}</dd>
-        <dt>SCL</dt><dd>${escapeHtml(s.scl) || '—'}</dd>
+        <dt>Domain</dt><dd>${escapeHtml(s.domain)}</dd>
+        <dt>SCL</dt><dd>${escapeHtml(s.scl) || '-'}</dd>
         <dt>RCB list</dt><dd>${escapeHtml(s.rcb_list) || 'none'}</dd>
-        <dt>Debug</dt><dd>${s.debug ? 'Oui' : 'Non'}</dd>
+        <dt>Debug</dt><dd>${s.debug ? 'Yes' : 'No'}</dd>
         <dt>Subscribed reports (${items.length})</dt><dd>${rcbList}</dd>
         ${errBlock}
       </dl>`;
@@ -259,11 +265,11 @@ SPDX-License-Identifier: Apache-2.0
           <td><strong>${escapeHtml(s.id)}</strong></td>
           <td>${escapeHtml(s.domain)}</td>
           <td>${escapeHtml(s.ied_host)}:${s.ied_port}</td>
-          <td>${s.debug ? 'Oui' : 'Non'}</td>
+          <td>${s.debug ? 'Yes' : 'No'}</td>
           <td class="actions">
             <button type="button" class="btn btn--small" data-action="expand" data-id="${escapeHtml(s.id)}" data-rowid="${rowId}">${isExp ? 'Hide' : 'Details'}</button>
             <button type="button" class="btn btn--small" data-action="debug" data-id="${escapeHtml(s.id)}" data-debug="${!s.debug}">${s.debug ? 'Disable debug' : 'Enable debug'}</button>
-            <button type="button" class="btn btn--small btn--danger" data-action="delete" data-id="${escapeHtml(s.id)}">Supprimer</button>
+            <button type="button" class="btn btn--small btn--danger" data-action="delete" data-id="${escapeHtml(s.id)}">Delete</button>
           </td>
         </tr>
         <tr class="details-row" id="${rowId}" data-id="${escapeHtml(s.id)}" style="display:${isExp ? 'table-row' : 'none'}"><td colspan="5">${detailsHtml(s)}</td></tr>`;
@@ -299,7 +305,7 @@ SPDX-License-Identifier: Apache-2.0
       tbody.querySelectorAll('[data-action="delete"]').forEach(btn => {
         btn.addEventListener('click', async () => {
           if (!confirm('Delete subscription "' + btn.dataset.id + '"?')) return;
-          setLoading('Suppression…');
+          setLoading('Deleting...');
           try {
             await del(btn.dataset.id);
             await load();
@@ -329,12 +335,12 @@ SPDX-License-Identifier: Apache-2.0
         const isExp = expanded.has(r.id);
         return `<div class="recent-card" data-id="${escapeHtml(r.id)}">
           <div class="info">
-            <strong>${escapeHtml(r.id)}</strong> — ${escapeHtml(r.domain)} @ ${escapeHtml(r.ied_host)}:${r.ied_port}
-            ${isRunning ? ' <span class="status running">(en cours)</span>' : ''}
+            <strong>${escapeHtml(r.id)}</strong> - ${escapeHtml(r.domain)} @ ${escapeHtml(r.ied_host)}:${r.ied_port}
+            ${isRunning ? ' <span class="status running">(running)</span>' : ''}
           </div>
           <div class="actions">
             <button type="button" class="btn btn--small" data-action="recent-expand" data-id="${escapeHtml(r.id)}" data-detailid="${detailId}">${isExp ? 'Hide' : 'Details'}</button>
-            ${!isRunning ? `<button type="button" class="btn btn--small btn--accent" data-action="relancer" data-idx="${idx}">Relancer</button>` : ''}
+            ${!isRunning ? `<button type="button" class="btn btn--small btn--accent" data-action="restart" data-idx="${idx}">Restart</button>` : ''}
           </div>
           <div class="recent-details" id="${detailId}" data-id="${escapeHtml(r.id)}" style="display:${isExp ? 'block' : 'none'};width:100%">${detailsHtml(r)}</div>
         </div>`;
@@ -352,13 +358,13 @@ SPDX-License-Identifier: Apache-2.0
           }
         });
       });
-      el.querySelectorAll('[data-action="relancer"]').forEach(btn => {
+      el.querySelectorAll('[data-action="restart"]').forEach(btn => {
         btn.addEventListener('click', async () => {
           const idx = parseInt(btn.dataset.idx, 10);
           const r = _recentsCache[idx];
           if (!r) return;
-          const p = { id: r.id, ied_host: r.ied_host, ied_port: r.ied_port, domain: r.domain, scl: r.scl || null, rcb_list: r.rcb_list || null, debug: r.debug };
-          setLoading('Relance…');
+          const { rcb_items, last_error, connected, ...p } = r;
+          setLoading('Restarting...');
           try {
             await createSub(p);
             await load();
@@ -370,10 +376,8 @@ SPDX-License-Identifier: Apache-2.0
     }
 
     function escapeHtml(s) {
-      if (s == null) return '';
-      const div = document.createElement('div');
-      div.textContent = s;
-      return div.innerHTML;
+      // Quotes too: the result also goes into attributes.
+      return String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
     }
 
     function setLoading(msg, isError) {
@@ -383,7 +387,7 @@ SPDX-License-Identifier: Apache-2.0
     }
 
     async function load() {
-      setLoading('Chargement…');
+      setLoading('Loading...');
       try {
         const [subsData, recentsData] = await Promise.all([subs(), recents()]);
         render(subsData);
@@ -398,7 +402,7 @@ SPDX-License-Identifier: Apache-2.0
 
     document.getElementById('refresh').addEventListener('click', load);
     document.getElementById('purge').addEventListener('click', async () => {
-      setLoading('Purge…');
+      setLoading('Deleting...');
       try {
         await purgeAll();
         await load();

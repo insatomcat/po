@@ -11,12 +11,11 @@ import json
 import uuid
 from dataclasses import asdict
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
-
-from .reporting import parse_triggers
+from typing import TYPE_CHECKING, Any, Optional, Tuple
+from urllib.parse import unquote
 
 if TYPE_CHECKING:
-    from .mms_service import SubscriptionManager, SubscriptionRuntime
+    from .mms_service import SubscriptionManager
 
 
 def handle_mms(
@@ -27,14 +26,15 @@ def handle_mms(
 ) -> Tuple[int, Any]:
     """
     Handle one MMS API request (the /logs SSE stream aside).
-    path: the path after /api/mms (e.g. "/subscriptions", "/recents")
+    path: the path after /api/mms (e.g. "/subscriptions", "/recents"), as received:
+    the ids in it are percent-decoded here
     method: GET, POST, PUT, DELETE
     body: raw body (JSON for POST/PUT)
     Returns (status_code, body), body being a JSON-serialisable dict/list, or None for 204.
     """
     from open61850.mms.control import ControlError
 
-    from .mms_service import CONFIG_FIELDS, COMMAND_POSITIONS, MMSCommandConfig, config_from_json, runtime_to_json
+    from .mms_service import COMMAND_POSITIONS, MMSCommandConfig, config_from_json, runtime_to_json
 
     path = (path or "/").rstrip("/") or "/"
 
@@ -64,7 +64,7 @@ def handle_mms(
 
     # GET /subscriptions/<id>
     if path.startswith("/subscriptions/") and method == "GET":
-        sub_id = path.split("/", 2)[2]
+        sub_id = unquote(path.split("/", 2)[2])
         rt = manager.get_subscription(sub_id)
         if not rt:
             return HTTPStatus.NOT_FOUND, {"error": f"subscription {sub_id!r} not found"}
@@ -89,32 +89,16 @@ def handle_mms(
 
     # PUT /subscriptions/<id>
     if path.startswith("/subscriptions/") and method == "PUT":
-        sub_id = path.split("/", 2)[2].rstrip("/")
+        sub_id = unquote(path.split("/", 2)[2])
         data, ok = _read_json()
         if not ok or data is None:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"}
-        allowed_fields = set(CONFIG_FIELDS)
-        update_fields: Dict[str, Any] = {}
-        for k, v in data.items():
-            if k not in allowed_fields:
-                continue
-            if k == "triggers" and v is not None:
-                try:
-                    parse_triggers(v)
-                except ValueError as e:
-                    return HTTPStatus.BAD_REQUEST, {"error": str(e)}
-            if k in ("ied_port", "integrity_ms", "first_instance") and v is not None:
-                try:
-                    v = int(v)
-                except (TypeError, ValueError):
-                    return HTTPStatus.BAD_REQUEST, {"error": f"invalid {k}"}
-                if k == "first_instance" and not 1 <= v <= 99:
-                    return HTTPStatus.BAD_REQUEST, {"error": "first_instance must be between 1 and 99"}
-            update_fields[k] = v
         try:
-            rt = manager.update_subscription(sub_id, update_fields)
+            rt = manager.update_subscription(sub_id, data)
         except KeyError:
             return HTTPStatus.NOT_FOUND, {"error": f"subscription {sub_id!r} not found"}
+        except ValueError as e:
+            return HTTPStatus.BAD_REQUEST, {"error": str(e)}
         return HTTPStatus.OK, _runtime_to_dict(rt)
 
     # DELETE /subscriptions
@@ -124,7 +108,7 @@ def handle_mms(
 
     # DELETE /subscriptions/<id>
     if path.startswith("/subscriptions/") and method == "DELETE":
-        sub_id = path.split("/", 2)[2]
+        sub_id = unquote(path.split("/", 2)[2])
         if not manager.get_subscription(sub_id):
             return HTTPStatus.NOT_FOUND, {"error": f"subscription {sub_id!r} not found"}
         manager.delete_subscription(sub_id)
@@ -141,29 +125,31 @@ def handle_mms(
         data, ok = _read_json()
         if not ok or data is None:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"}
+        cmd_id = str(data.get("id") or uuid.uuid4().hex)
+        for field in ("ied_host", "domain", "item"):
+            if field not in data:
+                return HTTPStatus.BAD_REQUEST, {"error": f"missing field: {field}"}
+            if not isinstance(data[field], str) or not data[field].strip():
+                return HTTPStatus.BAD_REQUEST, {"error": f"{field} must be a non-empty string"}
         try:
-            cmd_id = data.get("id") or uuid.uuid4().hex
-            ied_host = data["ied_host"]
-            ied_port = int(data.get("ied_port", 102))
-            domain = data["domain"]
-            item = data["item"]
-            name = str(data.get("name") or cmd_id)
-            position = str(data.get("position") or "closed")
-        except KeyError as e:
-            return HTTPStatus.BAD_REQUEST, {"error": f"missing field: {e.args[0]}"}
+            ied_port = int(data.get("ied_port") or 102)
         except (TypeError, ValueError):
-            return HTTPStatus.BAD_REQUEST, {"error": "invalid fields"}
+            ied_port = 0
+        if not 1 <= ied_port <= 65535:
+            return HTTPStatus.BAD_REQUEST, {"error": "ied_port must be between 1 and 65535"}
+        name = str(data.get("name") or cmd_id)
+        position = str(data.get("position") or "closed")
 
         if position not in COMMAND_POSITIONS:
             return HTTPStatus.BAD_REQUEST, {"error": f"position must be one of: {'|'.join(COMMAND_POSITIONS)}"}
 
         cfg = MMSCommandConfig(
-            id=str(cmd_id),
+            id=cmd_id,
             name=name,
-            ied_host=str(ied_host),
+            ied_host=data["ied_host"].strip(),
             ied_port=ied_port,
-            domain=str(domain),
-            item=str(item),
+            domain=data["domain"].strip(),
+            item=data["item"].strip(),
             position=position,
         )
         try:
@@ -179,7 +165,7 @@ def handle_mms(
 
     # GET /commands/<id>
     if path.startswith("/commands/") and method == "GET":
-        cmd_id = path.split("/", 2)[2]
+        cmd_id = unquote(path.split("/", 2)[2])
         cmd = manager.get_command(cmd_id)
         if not cmd:
             return HTTPStatus.NOT_FOUND, {"error": f"command {cmd_id!r} not found"}
@@ -187,7 +173,7 @@ def handle_mms(
 
     # DELETE /commands/<id>
     if path.startswith("/commands/") and method == "DELETE" and not path.endswith("/send"):
-        cmd_id = path.split("/", 2)[2]
+        cmd_id = unquote(path.split("/", 2)[2])
         try:
             manager.delete_command(cmd_id)
         except KeyError:
@@ -196,7 +182,7 @@ def handle_mms(
 
     # POST /commands/<id>/send
     if path.startswith("/commands/") and path.endswith("/send") and method == "POST":
-        cmd_id = path.split("/", 2)[2].removesuffix("/send")
+        cmd_id = unquote(path.split("/", 2)[2].removesuffix("/send"))
         try:
             result = manager.send_command(cmd_id)
         except KeyError:
@@ -218,8 +204,12 @@ def handle_mms(
 
 
 def serve_logs_sse(handler: Any) -> None:
-    """Server-sent events, like journalctl -f: the buffered lines first, then new ones."""
-    from po_logging import LOG_CONDITION, LOG_LINES, LOG_LOCK
+    """Server-sent events, like journalctl -f: the buffered lines first, then new ones.
+
+    Each event has an id. A browser that reconnects sends the last one it got
+    (Last-Event-ID) and receives what follows, not the whole buffer again.
+    """
+    from po_logging import LOG_BOOT, LOG_CONDITION, LOG_LINES, LOG_LOCK
 
     def escape_sse(s: str) -> str:
         return s.replace("\r", "").replace("\n", " ").replace("\x00", "")
@@ -230,26 +220,20 @@ def serve_logs_sse(handler: Any) -> None:
     handler.send_header("Connection", "keep-alive")
     handler.end_headers()
 
-    last_sent_seq = 0
+    boot, _, seq_text = (handler.headers.get("Last-Event-ID") or "").partition("-")
+    last_sent_seq = int(seq_text) if boot == LOG_BOOT and seq_text.isdigit() else 0
     while True:
         try:
             # Copy the lines to send under the lock, without I/O (keeps the loggers unblocked)
             with LOG_LOCK:
-                to_send = [
-                    (seq, line)
-                    for seq, line in LOG_LINES
-                    if seq > last_sent_seq
-                ]
+                to_send = [(seq, line) for seq, line in LOG_LINES if seq > last_sent_seq]
                 if to_send:
                     last_sent_seq = to_send[-1][0]
                 else:
                     LOG_CONDITION.wait(timeout=0.5)
             # Send outside the lock so logging is not blocked
-            for _seq, line in to_send:
-                handler.wfile.write(f"data: {escape_sse(line)}\n\n".encode("utf-8"))
-                handler.wfile.flush()
-            if not to_send:
-                handler.wfile.write(b": \n\n")
-                handler.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
+            events = "".join(f"id: {LOG_BOOT}-{seq}\ndata: {escape_sse(line)}\n\n" for seq, line in to_send)
+            handler.wfile.write((events or ": \n\n").encode("utf-8"))
+            handler.wfile.flush()
+        except OSError:  # the client left
             break

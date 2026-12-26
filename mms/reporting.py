@@ -263,12 +263,8 @@ def _numeric_paths(value: IECData, mms_type: Optional[MmsType]) -> list[str]:
 
 
 def _dbpos_state(value: BitStringData) -> float:
-    first = value.value[0] if value.value else 0
-    if first & 0x80:
-        return 2.0  # on / closed
-    if first & 0x40:
-        return 1.0  # off / open
-    return 0.0  # intermediate
+    """Dbpos: 0 intermediate, 1 off (open), 2 on (closed), 3 bad state."""
+    return float((value.value[0] if value.value else 0) >> 6)
 
 
 def _pos_components(value: IECData, mms_type: Optional[MmsType]) -> dict[str, float]:

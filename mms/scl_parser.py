@@ -86,7 +86,7 @@ def _parse_data_type_templates(
     Read DataTypeTemplates:
 
     - LNodeType id -> { DO name -> DOType id }
-    - DOType id   -> { DA name -> (DA type id, bType) }
+    - DOType id   -> { DA name -> (DA type id, bType), SDO name -> (DOType id, "SDO") }
     - DAType id   -> [BDA names] (for the mag/ang components, etc.)
     - EnumType id -> { ordinal(int) -> label(str) }
     """
@@ -128,6 +128,8 @@ def _parse_data_type_templates(
                     btype = da.get("bType") or ""
                     if name:
                         da_map[name] = (da_type, btype)
+                elif _tag(da, "SDO") and da.get("name"):
+                    da_map[da.get("name") or ""] = (da.get("type") or "", "SDO")
             dotypes[did] = da_map
         elif _tag(elem, "DAType"):
             aid = elem.get("id") or ""
@@ -178,9 +180,11 @@ def _resolve_fcda_components(
     da_info = da_map.get(da_name)
     if not da_info:
         return None
-    da_type, _ = da_info
+    da_type, btype = da_info
     if not da_type:
         return None
+    if btype == "SDO":  # A.phsA: the attributes of its own DOType
+        return list(dotypes.get(da_type, {})) or None
     return datypes.get(da_type)
 
 
@@ -235,6 +239,7 @@ def _data_set_keys(ied_name: str, ld_inst: str, ln_class: str, ln_inst: str, ds_
     if ln_part != ln_class:
         ln_variants.append(ln_class)
     for ln in ln_variants:
+        keys.append(f"{ied_name}{ld_inst}/{ln}${ds_name}")  # the MMS reference (IEC 61850-8-1)
         keys.append(f"{ied_name}/{ln}${ds_name}")
         keys.append(f"{ied_name}_1{ld_inst}/{ln}${ds_name}")
     keys.append(f"{ied_name}/{ld_inst}${ds_name}")
