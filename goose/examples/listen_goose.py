@@ -225,7 +225,7 @@ def run_api_problem_diag(base_url: str, *, poll_s: float = 1.0) -> None:
                     kind = prob.get("kind", "")
                     go_id = prob.get("go_id", "")
                     ts = prob.get("ts_goose") or prob.get("ts_expected")
-                    ts_s = fmt_rx_ts(float(ts)) if ts is not None else "—"
+                    ts_s = fmt_rx_ts(float(ts)) if ts is not None else "-"
                     delta = prob.get("delta_net_ms")
                     msg = prob.get("message") or kind
                     if kind == "delay_exceeded" and delta is not None:
@@ -335,7 +335,6 @@ def print_epoch_audit(epoch: StNumEpoch, delay_ms: float) -> None:
     if not frames:
         return
 
-    sq_nums = [f.sq_num for f in frames]
     sq0_frames = [f for f in frames if f.sq_num == 0]
     warnings: List[str] = []
 

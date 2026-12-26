@@ -9,8 +9,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/root/goose
-ExecStart=/usr/bin/python3 /root/goose/goose_service.py
+WorkingDirectory=/root/po
+ExecStart=/usr/bin/python3 /root/po/goose/goose_service.py
 Restart=on-failure
 RestartSec=5
 

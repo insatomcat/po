@@ -8,10 +8,12 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import shlex
 import sys
+import urllib.error
 import urllib.request
-from urllib.parse import urlparse
 from typing import Any, List
+from urllib.parse import quote, urlparse
 
 ROOT = pathlib.Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -58,6 +60,8 @@ def _parse_values(values: List[str]) -> List[Any]:
                 raise ValueError(f"invalid raw value (expected TAG:HEX): {val!r}")
             tag_str, hex_str = val.split(":", 1)
             all_data.append(["raw", int(tag_str, 0), hex_str.strip()])
+        elif t == "json":
+            all_data.append(json.loads(val))
         else:
             raise ValueError(f"unknown type: {t!r}")
     return all_data
@@ -106,18 +110,18 @@ def build_stream_config(args: argparse.Namespace) -> dict:
     }
 
 
-def _api_path(base_url: str, path: str) -> str:
-    """API path: /api/goose/... for the unified service (7050), /api/... standalone (7053)."""
-    u = base_url.rstrip("/")
-    parsed = urlparse(u)
-    port = parsed.port
-    if port == 7050:
-        return f"/api/goose{path}"
-    return f"/api{path}"
+def _api_path(base_url: str, path: str, standalone: bool = False) -> str:
+    """/api/goose/... for the unified service; /api/... for goose_service.py (--standalone, or its port 7053)."""
+    if standalone or urlparse(base_url).port == 7053:
+        return f"/api{path}"
+    return f"/api/goose{path}"
+
+
+_standalone = False  # --standalone
 
 
 def _api_request(base_url: str, method: str, path: str, body: dict | None = None) -> dict:
-    full_path = _api_path(base_url, path)
+    full_path = _api_path(base_url, path, _standalone)
     url = f"{base_url.rstrip('/')}{full_path}"
     data = json.dumps(body).encode("utf-8") if body else None
     req = urllib.request.Request(
@@ -157,13 +161,13 @@ def cmd_modify(args: argparse.Namespace, base_url: str) -> None:
     if not body:
         print("Nothing to change.", file=sys.stderr)
         sys.exit(1)
-    result = _api_request(base_url, "PATCH", f"/streams/{stream_id}", body=body)
+    result = _api_request(base_url, "PATCH", f"/streams/{quote(stream_id, safe='')}", body=body)
     print(f"Stream changed: {stream_id}")
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 def cmd_delete(args: argparse.Namespace, base_url: str) -> None:
-    _api_request(base_url, "DELETE", f"/streams/{args.stream_id}")
+    _api_request(base_url, "DELETE", f"/streams/{quote(args.stream_id, safe='')}")
     print(f"Stream deleted: {args.stream_id}")
 
 
@@ -178,33 +182,22 @@ def cmd_list(args: argparse.Namespace, base_url: str) -> None:
 
 
 def _value_to_spec(v: Any) -> str:
-    """Turn one all_data item into a --value TYPE:VALUE argument."""
-    # Forme brute: ["raw", tag, hex]
-    if isinstance(v, list) and len(v) == 3 and v[0] == "raw":
-        tag = int(v[1])
-        hex_str = str(v[2])
-        return f"raw:{tag}:{hex_str}"
-    # bool
+    """Turn one all_data item into a --value TYPE:VALUE argument that gives it back."""
     if isinstance(v, bool):
         return f"b:{'1' if v else '0'}"
-    # int
     if isinstance(v, int):
         return f"i:{v}"
-    # str
-    if isinstance(v, str):
-        if v == "\x00":
-            # Common case: a NUL byte
-            return "s:'\\\\x00'"
-        # Quoting of unusual values is left to the user.
+    if isinstance(v, dict) and set(v) == {"raw", "hex"}:
+        return f"raw:{v['raw']}:{v['hex']}"
+    if isinstance(v, str) and v.isascii() and v.isprintable() and "\\" not in v:
         return f"s:{v}"
-    # fallback: repr
-    return f"s:{repr(v)}"
+    return f"json:{json.dumps(v)}"  # everything else: bit strings, times, structures, escapes
 
 
 def cmd_update_cmd(args: argparse.Namespace, base_url: str) -> None:
     """Print a prefilled 'modify' command for one stream."""
     stream_id = args.stream_id
-    s = _api_request(base_url, "GET", f"/streams/{stream_id}")
+    s = _api_request(base_url, "GET", f"/streams/{quote(stream_id, safe='')}")
     all_data = s.get("all_data", [])
 
     cmd_lines: list[str] = []
@@ -214,7 +207,7 @@ def cmd_update_cmd(args: argparse.Namespace, base_url: str) -> None:
     # Offer the current all_data values as --value arguments
     for v in all_data:
         spec = _value_to_spec(v)
-        cmd_lines.append(f"  --value {spec} \\")
+        cmd_lines.append(f"  --value {shlex.quote(spec)} \\")
 
     # List the other editable fields as comments.
     cmd_lines.append("  # --ttl {ttl} --gocb-ref '{gocb_ref}' --dat-set '{dat_set}' --go-id '{go_id}'".format(
@@ -224,7 +217,7 @@ def cmd_update_cmd(args: argparse.Namespace, base_url: str) -> None:
         go_id=s.get("go_id", ""),
     ))
 
-    # Drop the trailing backslash.
+    # A comment ends the command: no backslash before it.
     if cmd_lines[-2].endswith(" \\"):
         cmd_lines[-2] = cmd_lines[-2].rstrip(" \\")
 
@@ -280,6 +273,11 @@ def main() -> None:
         default="http://localhost:7050",
         help="Service URL (unified: 7050, standalone: 7053)",
     )
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="The URL is a goose_service.py (assumed on port 7053), not the unified service",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     _add_parser(sub)
     _modify_parser(sub)
@@ -289,6 +287,8 @@ def main() -> None:
     d.add_argument("stream_id")
     args = parser.parse_args()
     base_url = args.service.rstrip("/")
+    global _standalone
+    _standalone = args.standalone
 
     try:
         if args.command == "add":
@@ -301,11 +301,14 @@ def main() -> None:
             cmd_delete(args, base_url)
         elif args.command == "list":
             cmd_list(args, base_url)
+    except urllib.error.HTTPError as e:
+        print(f"API error {e.code}: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        sys.exit(1)
+    except ValueError as e:
+        print(f"Invalid value: {e}", file=sys.stderr)
+        sys.exit(1)
     except urllib.error.URLError as e:
         print(f"Cannot reach the service: {e}", file=sys.stderr)
-        sys.exit(1)
-    except json.JSONDecodeError as e:
-        print(f"API error: {e}", file=sys.stderr)
         sys.exit(1)
 
 

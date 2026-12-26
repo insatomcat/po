@@ -6,10 +6,11 @@ from __future__ import annotations
 import logging
 import binascii
 import queue
+import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple, Union
 
@@ -69,6 +70,54 @@ def _build_frame(
     )
 
 
+class FrameSender:
+    """Sends raw Ethernet frames through one AF_PACKET socket per interface, kept open (Linux, CAP_NET_RAW).
+
+    Closing such a socket makes the kernel wait for every CPU (synchronize_net, several ms):
+    opening one per frame delays a trip and each fast retransmission behind it.
+    """
+
+    def __init__(self) -> None:
+        self._sockets: Dict[str, socket.socket] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _open(iface: str) -> socket.socket:
+        family = getattr(socket, "AF_PACKET", None)
+        if family is None:
+            raise OSError("sending raw frames needs Linux (AF_PACKET)")
+        sock = socket.socket(family, socket.SOCK_RAW)  # protocol 0: this socket receives nothing
+        try:
+            sock.bind((iface, 0))
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    def send(self, iface: str, frame: bytes) -> None:
+        with self._lock:
+            sock = self._sockets.get(iface)
+            if sock is not None:
+                try:
+                    sock.send(frame)
+                    return
+                except OSError:  # the interface may have been created again: one more try, on a new socket
+                    self._sockets.pop(iface).close()
+            sock = self._open(iface)
+            try:
+                sock.send(frame)
+            except OSError:
+                sock.close()
+                raise
+            self._sockets[iface] = sock
+
+    def close(self) -> None:
+        with self._lock:
+            for sock in self._sockets.values():
+                sock.close()
+            self._sockets.clear()
+
+
 @dataclass
 class GoosePublisher:
     """Publishes GOOSE frames on a network interface."""
@@ -78,6 +127,7 @@ class GoosePublisher:
     app_id: int
     vlan_id: Optional[int] = None
     vlan_priority: Optional[int] = None
+    _sender: FrameSender = field(default_factory=FrameSender, repr=False, compare=False)
 
     def send(
         self,
@@ -86,7 +136,7 @@ class GoosePublisher:
         count: int = 1,
         inter: float = 0.0,
     ) -> None:
-        """Send one or more GOOSE frames."""
+        """Send one or more GOOSE frames, ``inter`` seconds apart."""
         raw = _build_frame(
             dst_mac=dst_mac,
             src_mac=self.src_mac,
@@ -95,9 +145,13 @@ class GoosePublisher:
             vlan_id=self.vlan_id,
             vlan_priority=self.vlan_priority,
         )
-        from scapy.all import sendp  # type: ignore[import-untyped]
+        for i in range(count):
+            if i and inter > 0:
+                time.sleep(inter)
+            self._sender.send(self.iface, raw)
 
-        sendp(raw, iface=self.iface, count=count, inter=inter, verbose=False)
+    def close(self) -> None:
+        self._sender.close()
 
 
 @dataclass(frozen=True)
@@ -120,43 +174,30 @@ class GooseSubscriber:
         self.app_id = app_id
         self.callback = callback
         self.debug = debug
-        self._queue: queue.Queue[_RawPacket] = queue.Queue(maxsize=_QUEUE_MAX)
+        self._queue: queue.SimpleQueue[Optional[_RawPacket]] = queue.SimpleQueue()
         self._drops = 0
         self._packets = 0
-        self._worker: Optional[threading.Thread] = None
-        self._worker_lock = threading.Lock()
+        self._handled = 0  # frames given to the callback
+        self._handled_max = 0  # 0: no limit
         self._mux: Optional[object] = None
 
-    def _ensure_worker(self) -> None:
-        with self._worker_lock:
-            if self._worker is not None and self._worker.is_alive():
-                return
-            self._worker = threading.Thread(
-                target=self._worker_loop,
-                daemon=True,
-                name="goose-subscriber-worker",
-            )
-            self._worker.start()
-
     def _worker_loop(self) -> None:
+        """Decode the frames and call the callback, until the None that ends the run."""
         while True:
+            item = self._queue.get()
+            if item is None:
+                return
             try:
-                item = self._queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            self._handle_raw(item.ts_rx, item.raw)
+                self._handle_raw(item.ts_rx, item.raw)
+            except Exception:  # one frame's failure must not end the capture
+                log.exception("[goose] GOOSE callback")
 
     def _enqueue_raw(self, ts_rx: float, raw: bytes) -> None:
-        self._ensure_worker()
-        try:
-            self._queue.put_nowait(_RawPacket(ts_rx=ts_rx, raw=raw))
-        except queue.Full:
+        self._packets += 1
+        if self._queue.qsize() < _QUEUE_MAX:
+            self._queue.put(_RawPacket(ts_rx=ts_rx, raw=raw))
+        else:
             self._drops += 1
-
-    def _drain_queue(self, timeout_s: float = 2.0) -> None:
-        deadline = time.time() + timeout_s
-        while time.time() < deadline and not self._queue.empty():
-            time.sleep(0.01)
 
     def _handle_raw(self, ts_rx: float, raw: bytes) -> None:
         parsed = parse_ethernet_goose(raw)
@@ -187,6 +228,9 @@ class GooseSubscriber:
             pdu=pdu,
             ts_rx=ts_rx,
         )
+        if self._handled_max and self._handled >= self._handled_max:
+            return
+        self._handled += 1
         if self.callback:
             self.callback(frame)
 
@@ -211,36 +255,32 @@ class GooseSubscriber:
         except Exception:
             return False
 
-    def _on_mux_packet(self, ts_rx: float, raw: bytes) -> None:
-        parsed = parse_ethernet_goose(raw)
-        if parsed is None:
-            return
-        _, _, app_id, _, _, _ = parsed
-        if self.app_id is not None and app_id != self.app_id:
-            return
-        self._packets += 1
-        self._enqueue_raw(ts_rx, raw)
-
     def run_until(
         self,
         should_stop: Callable[[], bool],
         poll_s: float = 0.05,
     ) -> int:
         """Capture until should_stop() returns True (shared process bus capture)."""
-        self._ensure_worker()
+        worker = threading.Thread(target=self._worker_loop, daemon=True, name="goose-subscriber-worker")
+        worker.start()
+        try:
+            self._capture_until(should_stop, poll_s)
+        finally:
+            self._queue.put(None)  # after the frames received so far
+            worker.join(timeout=2.0)
+        return self._drops
 
+    def _capture_until(self, should_stop: Callable[[], bool], poll_s: float) -> None:
         if self._use_processbus_mux():
             from processbus_capture import ProcessbusCapture  # noqa: WPS433
 
-            mux = ProcessbusCapture.get(self.iface)
-            unsubscribe = mux.subscribe_goose(self._on_mux_packet)
+            unsubscribe = ProcessbusCapture.get(self.iface).subscribe_goose(self._enqueue_raw)
             try:
                 while not should_stop():
                     time.sleep(poll_s)
             finally:
                 unsubscribe()
-            self._drain_queue()
-            return self._drops
+            return
 
         log.warning(
             f"[goose] WARNING: direct capture on {self.iface} "
@@ -253,13 +293,8 @@ class GooseSubscriber:
         ) as cap:
             while not should_stop():
                 frame = cap.recv()
-                if frame is None:
-                    continue
-                self._packets += 1
-                self._enqueue_raw(frame.timestamp, frame.data)
-
-        self._drain_queue()
-        return self._drops
+                if frame is not None:
+                    self._enqueue_raw(frame.timestamp, frame.data)
 
     def start(
         self,
@@ -267,22 +302,29 @@ class GooseSubscriber:
         timeout: Optional[Union[int, float]] = None,
         stop_filter: Optional[Callable[..., bool]] = None,
     ) -> None:
-        """Blocking capture (CLI); prefer run_until() for long runs."""
+        """Blocking capture (CLI), until ``count`` frames (0: no limit), ``timeout`` seconds or stop_filter.
+
+        Prefer run_until() for long runs.
+        """
         deadline: Optional[float] = None
         if timeout is not None:
             deadline = time.time() + float(timeout)
-        n = 0
+        self._handled = 0
+        self._handled_max = count
 
         def should_stop() -> bool:
             if stop_filter is not None and stop_filter(None):
                 return True
             if deadline is not None and time.time() >= deadline:
                 return True
-            if count > 0 and n >= count:
+            if count > 0 and self._handled >= count:
                 return True
             return False
 
-        self.run_until(should_stop=should_stop)
+        try:
+            self.run_until(should_stop=should_stop)
+        finally:
+            self._handled_max = 0
 
 
 def decode_hex_goose(hex_str: str) -> GoosePDU:

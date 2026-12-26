@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,10 +15,19 @@ import pytest
 
 from goose61850 import service as goose_service
 from goose61850.codec import decode_goose_pdu, encode_goose_pdu
-from goose61850.transport import _build_frame, parse_ethernet_goose
+from goose61850.transport import FrameSender, _build_frame, parse_ethernet_goose
 from goose61850.types import GoosePDU
 from open61850.data import encode_utc_time
-from iec_data import BitStringData, BoolData, FloatData, IntData, RawData, TimestampData, UIntData
+from iec_data import (
+    BitStringData,
+    BoolData,
+    FloatData,
+    IntData,
+    RawData,
+    TimestampData,
+    UIntData,
+    VisibleStringData,
+)
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -250,3 +260,197 @@ def test_restart_from_recent_is_a_new_state(service: goose_service.GooseService)
     (restarted,) = service.list_streams()
     assert (restarted.st_num, restarted.sq_num) == (6, 0)
     assert restarted.changed_at > stream.changed_at
+
+
+def test_a_change_after_a_partial_reload_keeps_a_copy(service: goose_service.GooseService, tmp_path: Path) -> None:
+    service.add_stream(dict(STREAM_CONFIG))
+    path = tmp_path / "streams.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved["streams"].append({"id": "no other field"})
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    goose_service.GooseService().add_stream({**STREAM_CONFIG, "go_id": "GOOSE_2"})
+    assert len(json.loads(path.read_text(encoding="utf-8"))["streams"]) == 2
+    assert json.loads((tmp_path / "streams.json.unreadable").read_text(encoding="utf-8")) == saved
+
+
+# --- changes through the API -------------------------------------------------
+
+
+def _call(service: goose_service.GooseService, method: str, path: str, body: object = None) -> tuple[int, dict]:
+    return goose_service._handle_api(service, path, method, None if body is None else json.dumps(body).encode())
+
+
+def test_every_field_can_be_changed(service: goose_service.GooseService) -> None:
+    stream = service.add_stream(dict(STREAM_CONFIG))
+    changes = {
+        "iface": "eth1", "src_mac": "00:02:a3:00:00:02", "dst_mac": "01:0c:cd:01:00:02", "app_id": "0x200",
+        "vlan_id": 5, "vlan_priority": 4, "gocb_ref": "g", "dat_set": "d", "go_id": "i", "ttl": 1000,
+        "conf_rev": 2, "simulation": True, "nds_com": True, "all_data": [1],
+    }
+    status, answer = _call(service, "PATCH", f"/streams/{stream.id}", {**changes, "st_num": 50, "last_error": "x"})
+    assert status == 200
+    assert {k: answer[k] for k in changes} == {**changes, "app_id": 0x200}
+    assert (answer["st_num"], answer["sq_num"], answer["last_error"]) == (2, 0, None)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ttl": 0}, {"ttl": "x"}, {"ttl": True}, {"ttl": 2**32}, {"app_id": 0x10000}, {"vlan_id": 4096},
+        {"vlan_priority": 8}, {"dst_mac": "01:0c"}, {"iface": ""}, {"simulation": "false"}, {"all_data": "x"},
+        {"all_data": [{"bit-string": "zz"}]}, {"all_data": [None]}, {"all_data": [{"int": 1.5}]}, {"tll": 5}, {},
+    ],
+)
+def test_an_invalid_change_leaves_the_stream_as_it_was(service: goose_service.GooseService, changes: dict) -> None:
+    stream = service.add_stream(dict(STREAM_CONFIG))
+    before = goose_service._stream_to_dict(stream)
+    status, answer = _call(service, "PATCH", f"/streams/{stream.id}", changes)
+    assert status == 400 and answer["error"]
+    assert goose_service._stream_to_dict(stream) == before
+
+
+@pytest.mark.parametrize("missing", ["iface", "src_mac", "app_id", "gocb_ref"])
+def test_a_stream_needs_its_addresses(service: goose_service.GooseService, missing: str) -> None:
+    config = {k: v for k, v in STREAM_CONFIG.items() if k != missing}
+    status, answer = _call(service, "POST", "/streams", config)
+    assert status == 400 and missing in answer["error"]
+    assert service.list_streams() == []
+
+
+# --- sending -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("ttl", "slowest_ms"), [(10_000, 2000), (1000, 500), (15, 10)])
+def test_two_messages_at_least_per_time_allowed_to_live(
+    service: goose_service.GooseService, ttl: int, slowest_ms: float
+) -> None:
+    stream = service.add_stream({**STREAM_CONFIG, "ttl": ttl})
+    now, intervals = time.monotonic(), []
+    for _ in range(12):
+        assert service._due_frames(now)
+        intervals.append(round((stream.next_send_time - now) * 1000, 3))
+        now = stream.next_send_time
+    assert intervals[0] == 10 and intervals == sorted(intervals)
+    assert intervals[-1] == slowest_ms
+
+
+class _Socket:
+    """Stands for an AF_PACKET socket; fails while ``error`` is set."""
+
+    error: OSError | None = None
+    opened: list[_Socket] = []
+
+    def __init__(self, iface: str) -> None:
+        self.iface, self.closed = iface, False
+        self.sent: list[tuple[float, bytes]] = []
+        self.opened.append(self)
+
+    def send(self, frame: bytes) -> None:
+        if self.error is not None:
+            raise self.error
+        self.sent.append((time.monotonic(), frame))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def sockets(monkeypatch: pytest.MonkeyPatch) -> type[_Socket]:
+    monkeypatch.setattr(_Socket, "opened", [])
+    monkeypatch.setattr(_Socket, "error", None)
+    monkeypatch.setattr(FrameSender, "_open", staticmethod(_Socket))
+    return _Socket
+
+
+def test_one_socket_per_interface(sockets: type[_Socket]) -> None:
+    sender = FrameSender()
+    for iface in ("a", "b", "a"):
+        sender.send(iface, b"x")
+    assert [(s.iface, len(s.sent)) for s in sockets.opened] == [("a", 2), ("b", 1)]
+    sender.close()
+    assert all(s.closed for s in sockets.opened)
+
+
+def test_a_new_socket_when_the_interface_was_created_again(sockets: type[_Socket]) -> None:
+    sender = FrameSender()
+    sender.send("a", b"1")
+    first = sockets.opened[0]
+    first.error = OSError(19, "No such device")
+    sender.send("a", b"2")
+    assert first.closed and [f for _, f in sockets.opened[1].sent] == [b"2"]
+
+
+def _wait(condition: Callable[[], bool], timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.002)
+
+
+def test_a_change_is_sent_at_once(service: goose_service.GooseService, sockets: type[_Socket]) -> None:
+    stream = service.add_stream(dict(STREAM_CONFIG))
+    stream.next_send_time = time.monotonic() + 60  # quiet: only a change may send
+    service.start_sender_only()
+    try:
+        time.sleep(0.05)
+        start = time.monotonic()
+        service.modify_stream(stream.id, {"all_data": [False]})
+        _wait(lambda: bool(sockets.opened and sockets.opened[0].sent))
+        sent_at, frame = sockets.opened[0].sent[0]
+        assert sent_at - start < 0.05
+        pdu = decode_goose_pdu(parse_ethernet_goose(frame)[5])  # type: ignore[index]
+        assert (pdu.st_num, pdu.sq_num) == (2, 0)
+    finally:
+        service.stop()
+
+
+def test_the_api_says_why_a_stream_is_not_sent(
+    service: goose_service.GooseService, sockets: type[_Socket], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(sockets, "error", OSError(100, "Network is down"))
+    stream = service.add_stream(dict(STREAM_CONFIG))
+    service.start_sender_only()
+    try:
+        def error() -> object:
+            return _call(service, "GET", f"/streams/{stream.id}")[1]["last_error"]
+
+        _wait(lambda: error() is not None)
+        assert "Network is down" in str(error())
+        time.sleep(0.1)  # several retransmissions
+        assert sum("Cannot send stream" in r.message for r in caplog.records) == 1
+        monkeypatch.setattr(sockets, "error", None)
+        _wait(lambda: error() is None)
+    finally:
+        service.stop()
+
+
+# --- goose_cli -----------------------------------------------------------------
+
+
+def test_cli_values_reach_the_stream(service: goose_service.GooseService, monkeypatch: pytest.MonkeyPatch) -> None:
+    import goose_cli
+
+    values = ["bool:true", "int:-3", "str:abc", "raw:0x91:00", 'json:{"int": 5}', 'json:{"bit-string": "06", "unused": 1}']
+    parsed = goose_cli._serialize_all_data(goose_cli._parse_values(values))
+    stream = service.add_stream({**STREAM_CONFIG, "all_data": json.loads(json.dumps(parsed))})
+    assert stream.all_data == [
+        BoolData(True), IntData(-3), VisibleStringData("abc"), RawData(0x91, b"\x00"), IntData(5),
+        BitStringData(b"\x06", 1),
+    ]
+
+
+@pytest.mark.parametrize("value", ["true", "x:1", "raw:1", "int:a", "json:{"])
+def test_cli_refuses_other_values(value: str) -> None:
+    import goose_cli
+
+    with pytest.raises(ValueError):
+        goose_cli._parse_values([value])
+
+
+def test_cli_paths() -> None:
+    import goose_cli
+
+    assert goose_cli._api_path("http://h:7050", "/streams") == "/api/goose/streams"
+    assert goose_cli._api_path("http://h:7053", "/streams") == "/api/streams"
+    assert goose_cli._api_path("http://h:80", "/streams", standalone=True) == "/api/streams"

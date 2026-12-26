@@ -13,11 +13,10 @@ description = "Send, receive and analyse GOOSE messages (IEC 61850-8-1)."
 authors = [
   { name = "Florent Carli" }
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
-  "open61850>=0.1.1",
-  "scapy>=2.5.0",
+  "open61850>=0.9.33",
 ]
 
 [project.urls]
-Homepage = "https://example.com/goose61850"
+Homepage = "https://github.com/insatomcat/po"

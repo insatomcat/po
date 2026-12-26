@@ -5,18 +5,19 @@
 """GOOSE service entry point (HTTP API and continuous publication)."""
 from __future__ import annotations
 
-import logging
 import argparse
+import logging
 import pathlib
 import signal
 import sys
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _path in (ROOT.parent, ROOT):  # iec_data and http_json are at the root of the repository
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
-from goose61850.service import GooseService  # type: ignore[import-not-found]
+from goose61850.service import GooseService  # noqa: E402
 
 log = logging.getLogger(__name__)
 

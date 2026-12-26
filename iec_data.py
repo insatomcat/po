@@ -10,6 +10,7 @@ including the legacy goose_cli forms.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from open61850 import ber
@@ -53,13 +54,19 @@ def decode_iec_data_sequence(data: bytes) -> list[IECData]:
 
 
 def iec_data_to_json(d: IECData) -> Any:
-    """Convert a Data value to a JSON-serializable value."""
-    if isinstance(d, (BoolData, IntData, UIntData, FloatData)):
+    """Convert a Data value to a JSON-serializable value, which iec_data_from_json turns back into the same.
+
+    A plain number is unsigned when it is positive (the historical reading), so a
+    positive signed integer is written {"int": 5}.
+    """
+    if isinstance(d, IntData):
+        return d.value if d.value < 0 else {"int": d.value}
+    if isinstance(d, (BoolData, UIntData, FloatData)):
         return d.value
     if isinstance(d, (VisibleStringData, MmsStringData)):
         return d.value
     if isinstance(d, TimestampData):
-        return d.value.isoformat()
+        return {"utc-time": d.value.isoformat()}
     if isinstance(d, BitStringData):
         return {"bit-string": d.value.hex(), "unused": d.unused_bits}
     if isinstance(d, OctetStringData):
@@ -80,10 +87,73 @@ def _legacy_tag_to_ber(tag_num: int) -> int:
     return tag_num & 0xFF
 
 
-def iec_data_from_json(val: Any) -> IECData:
-    """Convert a JSON value to a Data value.
+def _hex(val: Any, form: str) -> bytes:
+    if not isinstance(val, str):
+        raise ValueError(f"{form}: a string of hexadecimal digits is expected, got {val!r}")
+    try:
+        return bytes.fromhex(val)
+    except ValueError:
+        raise ValueError(f"{form}: invalid hexadecimal {val!r}") from None
 
-    Also accepts the legacy raw tuple ``["raw", tag_num, hex_str]``.
+
+def _integer(val: Any, form: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{form}: an integer is expected, got {val!r}")
+    return val
+
+
+def _items(val: Any, form: str) -> list[IECData]:
+    if not isinstance(val, list):
+        raise ValueError(f"{form}: a list is expected, got {val!r}")
+    return [iec_data_from_json(e) for e in val]
+
+
+def _raw(tag: Any, hex_value: Any) -> RawData:
+    try:
+        number = int(tag)
+    except (TypeError, ValueError):
+        raise ValueError(f"raw: invalid tag {tag!r}") from None
+    return RawData(_legacy_tag_to_ber(number), _hex(hex_value, "raw"))
+
+
+def _iec_data_from_object(val: dict[str, Any]) -> IECData:
+    if "bit-string" in val:
+        unused = _integer(val.get("unused", 0), "bit-string unused")
+        if not 0 <= unused <= 7:
+            raise ValueError(f"bit-string: unused must be between 0 and 7, got {unused}")
+        return BitStringData(_hex(val["bit-string"], "bit-string"), unused)
+    if "octet-string" in val:
+        return OctetStringData(_hex(val["octet-string"], "octet-string"))
+    if "int" in val:
+        return IntData(_integer(val["int"], "int"))
+    if "uint" in val:
+        number = _integer(val["uint"], "uint")
+        if number < 0:
+            raise ValueError(f"uint: must not be negative, got {number}")
+        return UIntData(number)
+    if "utc-time" in val:
+        try:
+            moment = datetime.fromisoformat(str(val["utc-time"]).replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(f"utc-time: invalid ISO 8601 time {val['utc-time']!r}") from None
+        return TimestampData(moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc))
+    if "structure" in val:
+        return StructureData(_items(val["structure"], "structure"))
+    if "array" in val:
+        return ArrayData(_items(val["array"], "array"))
+    if "raw" in val:
+        return _raw(val["raw"], val.get("hex", ""))
+    raise ValueError(f"unknown value {val!r}")
+
+
+def iec_data_from_json(val: Any) -> IECData:
+    """Convert a JSON value to a Data value; ValueError when it stands for none.
+
+    true/false, numbers (an integer is unsigned unless it is negative), strings,
+    lists (arrays) and objects: {"int": 5}, {"uint": 5}, {"bit-string": "0680", "unused": 0},
+    {"octet-string": "ab"}, {"utc-time": "2026-01-01T00:00:00Z"}, {"structure": [...]},
+    {"array": [...]}, {"raw": 0x91, "hex": "..."}. Also accepts the legacy raw
+    tuple ``["raw", tag_num, hex_str]``.
     """
     if isinstance(val, bool):
         return BoolData(val)
@@ -100,29 +170,8 @@ def iec_data_from_json(val: Any) -> IECData:
         return VisibleStringData(val)
     if isinstance(val, (list, tuple)):
         if len(val) == 3 and val[0] == "raw":
-            try:
-                return RawData(_legacy_tag_to_ber(int(val[1])), bytes.fromhex(str(val[2])))
-            except (ValueError, TypeError):
-                pass
+            return _raw(val[1], val[2])
         return ArrayData([iec_data_from_json(e) for e in val])
     if isinstance(val, dict):
-        if "bit-string" in val:
-            try:
-                return BitStringData(bytes.fromhex(str(val["bit-string"])), int(val.get("unused", 0)))
-            except (ValueError, TypeError):
-                pass
-        if "octet-string" in val:
-            try:
-                return OctetStringData(bytes.fromhex(str(val["octet-string"])))
-            except (ValueError, TypeError):
-                pass
-        if "structure" in val:
-            return StructureData([iec_data_from_json(m) for m in val.get("structure", [])])
-        if "array" in val:
-            return ArrayData([iec_data_from_json(e) for e in val.get("array", [])])
-        if "raw" in val:
-            try:
-                return RawData(_legacy_tag_to_ber(int(val["raw"])), bytes.fromhex(str(val.get("hex", ""))))
-            except (ValueError, TypeError):
-                pass
-    return RawData(0, str(val).encode("utf-8", errors="replace"))
+        return _iec_data_from_object(val)
+    raise ValueError(f"unknown value {val!r}")

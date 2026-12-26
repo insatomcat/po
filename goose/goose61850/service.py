@@ -4,17 +4,28 @@
 """GOOSE service: continuous stream publication with an HTTP API."""
 from __future__ import annotations
 
-import logging
 import html as html_module
 import json
+import logging
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+
+from open61850.data import encode_binary_time, encode_utc_time
+from open61850.ethernet import mac_to_bytes
+
+import http_json
+import state_file
+from iec_data import IECData, RawData, TimestampData, iec_data_from_json, iec_data_to_json
+
+from .transport import FrameSender, _build_frame
+from .types import GoosePDU
 
 log = logging.getLogger(__name__)
 
@@ -22,12 +33,6 @@ log = logging.getLogger(__name__)
 _GOOSE_DIR = Path(__file__).resolve().parent.parent
 STREAMS_PATH = _GOOSE_DIR / "streams.json"
 RECENTS_PATH = _GOOSE_DIR / "recents.json"
-from urllib.parse import parse_qs, urlparse
-
-from open61850.data import encode_binary_time, encode_utc_time
-from iec_data import IECData, RawData, TimestampData, iec_data_from_json, iec_data_to_json
-from .transport import _build_frame
-from .types import GoosePDU
 
 
 @dataclass
@@ -57,6 +62,8 @@ class GooseStream:
     # Time of the last stNum change: the GOOSE t, and the time written into
     # the timestamps of allData. Retransmissions differ only by sqNum.
     changed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Why the last frame could not be sent (None: it was). Given by the API, not saved.
+    last_error: Optional[str] = None
 
     def new_state(self, min_interval_ms: float) -> None:
         """A state change: stNum + 1, sqNum back to 0, fast retransmission restarts now."""
@@ -73,7 +80,7 @@ class GooseStream:
             return TimestampData(now)
         if isinstance(v, RawData):
             if v.tag == 0x91:
-                # Respecte la longueur d'origine si > 8 octets.
+                # Keep the original length when it is over 8 bytes.
                 base = encode_utc_time(now)
                 if len(v.value) > 8:
                     return RawData(v.tag, base + v.value[8:])
@@ -128,9 +135,97 @@ def _stream_to_dict(s: GooseStream) -> Dict[str, Any]:
     }
 
 
-def _parse_all_data(raw: List[Any]) -> List[IECData]:
-    """Convert JSON values to IECData; also accepts the old ["raw", tag, hex] form."""
+def _stream_to_api(s: GooseStream) -> Dict[str, Any]:
+    return {**_stream_to_dict(s), "last_error": s.last_error}
+
+
+def _parse_all_data(raw: Any) -> List[IECData]:
+    """Convert JSON values to IECData (ValueError if one stands for none); also accepts the old ["raw", tag, hex]."""
+    if not isinstance(raw, list):
+        raise ValueError(f"all_data: a list is expected, got {raw!r}")
     return [iec_data_from_json(item) for item in raw]
+
+
+def _text(name: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name}: a non-empty string is expected, got {value!r}")
+    return value
+
+
+def _mac(name: str, value: Any) -> str:
+    text = _text(name, value)
+    try:
+        mac_to_bytes(text)
+    except ValueError:
+        raise ValueError(f"{name}: invalid MAC address {text!r}") from None
+    return text
+
+
+def _whole(name: str, value: Any, low: int, high: int) -> int:
+    """An integer between ``low`` and ``high``; its decimal or 0x text is accepted too."""
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise ValueError
+        number = int(value, 0) if isinstance(value, str) else value
+    except ValueError:
+        raise ValueError(f"{name}: an integer is expected, got {value!r}") from None
+    if not low <= number <= high:
+        raise ValueError(f"{name}: must be between {low} and {high}, got {number}")
+    return number
+
+
+def _flag(name: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name}: true or false is expected, got {value!r}")
+    return value
+
+
+_UINT32_MAX = 0xFFFFFFFF
+_FIELD_CHECKS: Dict[str, Callable[[Any], Any]] = {
+    "iface": lambda v: _text("iface", v).strip(),
+    "src_mac": lambda v: _mac("src_mac", v),
+    "dst_mac": lambda v: _mac("dst_mac", v),
+    "app_id": lambda v: _whole("app_id", v, 0, 0xFFFF),
+    "vlan_id": lambda v: None if v is None else _whole("vlan_id", v, 0, 0xFFF),
+    "vlan_priority": lambda v: None if v is None else _whole("vlan_priority", v, 0, 7),
+    "gocb_ref": lambda v: _text("gocb_ref", v),
+    "dat_set": lambda v: _text("dat_set", v),
+    "go_id": lambda v: _text("go_id", v),
+    "ttl": lambda v: _whole("ttl", v, 1, _UINT32_MAX),
+    "conf_rev": lambda v: _whole("conf_rev", v, 0, _UINT32_MAX),
+    "simulation": lambda v: _flag("simulation", v),
+    "nds_com": lambda v: _flag("nds_com", v),
+    "all_data": _parse_all_data,
+}
+# Given by the API with each stream and set by the service: ignored when a client sends them back.
+_READ_ONLY_FIELDS = frozenset({"id", "st_num", "sq_num", "last_error"})
+
+
+def check_stream_fields(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The stream fields of ``config`` checked and converted; ValueError on the first bad one."""
+    unknown = sorted(set(config) - set(_FIELD_CHECKS) - _READ_ONLY_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown field(s): {', '.join(unknown)}")
+    return {name: check(config[name]) for name, check in _FIELD_CHECKS.items() if name in config}
+
+
+def _stream_frame(s: GooseStream, pdu: Optional[GoosePDU] = None) -> bytes:
+    return _build_frame(
+        dst_mac=s.dst_mac,
+        src_mac=s.src_mac,
+        app_id=s.app_id,
+        pdu=pdu if pdu is not None else s.to_pdu(),
+        vlan_id=s.vlan_id,
+        vlan_priority=s.vlan_priority,
+    )
+
+
+def _check_encodable(s: GooseStream) -> None:
+    """Build one frame of the stream: what cannot be encoded is refused now, not at each send."""
+    try:
+        _stream_frame(s)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError(f"cannot encode this stream: {exc}") from exc
 
 
 class GooseService:
@@ -152,38 +247,35 @@ class GooseService:
         # Recently configured streams (10 at most).
         self._recent: List[Dict[str, Any]] = []
         self._streams_lock = threading.Lock()
+        self._save_lock = threading.Lock()  # held for a whole save: the last one written is the newest
         self._stop = threading.Event()
+        self._wake = threading.Event()  # a stream is due before the sender thread expects it
+        self._sender = FrameSender()
         self._sender_thread: Optional[threading.Thread] = None
         self._http_server: Optional[HTTPServer] = None
         # Load the saved streams, if any.
         self._load_state()
 
     def add_stream(self, config: Dict[str, Any]) -> GooseStream:
+        """Start a stream; ValueError when a field is missing or invalid."""
+        fields = check_stream_fields(config)
+        missing = [k for k in ("iface", "src_mac", "dst_mac", "app_id", "gocb_ref", "dat_set", "go_id") if k not in fields]
+        if missing:
+            raise ValueError(f"missing field(s): {', '.join(missing)}")
+        fields = {"vlan_id": None, "vlan_priority": None, "ttl": 5000, "conf_rev": 1, "simulation": False,
+                  "nds_com": False, "all_data": [], **fields}
+        s = GooseStream(
+            id=str(uuid.uuid4()),
+            st_num=1,
+            sq_num=0,
+            next_send_time=time.monotonic(),
+            current_interval_ms=float(max(self.IEC_MIN_MS, 1)),
+            **fields,
+        )
+        _check_encodable(s)
         with self._streams_lock:
-            stream_id = str(uuid.uuid4())
-            all_data = _parse_all_data(config.get("all_data", []))
-            s = GooseStream(
-                id=stream_id,
-                iface=config["iface"],
-                src_mac=config["src_mac"],
-                dst_mac=config["dst_mac"],
-                app_id=config["app_id"],
-                vlan_id=config.get("vlan_id"),
-                vlan_priority=config.get("vlan_priority"),
-                gocb_ref=config["gocb_ref"],
-                dat_set=config["dat_set"],
-                go_id=config["go_id"],
-                ttl=config.get("ttl", 5000),
-                conf_rev=config.get("conf_rev", 1),
-                simulation=config.get("simulation", False),
-                nds_com=config.get("nds_com", False),
-                all_data=all_data,
-                st_num=1,
-                sq_num=0,
-                next_send_time=time.monotonic(),
-                current_interval_ms=float(max(self.IEC_MIN_MS, 1)),
-            )
-            self._streams[stream_id] = s
+            self._streams[s.id] = s
+        self._wake.set()
 
         # Add the stream to the recent ones when its configuration is new.
         self._remember_recent(_stream_to_dict(s))
@@ -192,29 +284,25 @@ class GooseService:
         return s
 
     def modify_stream(self, stream_id: str, updates: Dict[str, Any]) -> Optional[GooseStream]:
+        """Change a stream, which is a new state (stNum + 1), even with the same values.
+
+        None when there is no such stream. ValueError when a field is invalid or
+        there is none to change: the stream goes on as it was.
+        """
+        fields = check_stream_fields(updates)
         with self._streams_lock:
             s = self._streams.get(stream_id)
             if s is None:
                 return None
-            if "all_data" in updates:
-                s.all_data = _parse_all_data(updates["all_data"])
-            if "ttl" in updates:
-                s.ttl = updates["ttl"]
-            if "gocb_ref" in updates:
-                s.gocb_ref = updates["gocb_ref"]
-            if "dat_set" in updates:
-                s.dat_set = updates["dat_set"]
-            if "go_id" in updates:
-                s.go_id = updates["go_id"]
-            if "conf_rev" in updates:
-                s.conf_rev = updates["conf_rev"]
-            if "simulation" in updates:
-                s.simulation = updates["simulation"]
-            if "nds_com" in updates:
-                s.nds_com = updates["nds_com"]
+            if not fields:
+                raise ValueError("no field to change")
+            _check_encodable(replace(s, **fields))
+            for name, value in fields.items():
+                setattr(s, name, value)
             s.new_state(float(max(self.IEC_MIN_MS, 1)))
+        self._wake.set()
 
-        # Sauvegarde hors section critique.
+        # Save outside the critical section.
         self._save_state()
         return s
 
@@ -292,6 +380,30 @@ class GooseService:
             self._recent.insert(0, entry)
             self._recent = self._recent[:10]
 
+    def _stream_from_saved(self, entry: Dict[str, Any], *, stream_id: str) -> GooseStream:
+        """The stream of a saved entry; KeyError, TypeError or ValueError when it is incomplete."""
+        return GooseStream(
+            id=stream_id,
+            iface=str(entry["iface"]),
+            src_mac=str(entry["src_mac"]),
+            dst_mac=str(entry["dst_mac"]),
+            app_id=int(entry["app_id"]),
+            vlan_id=entry.get("vlan_id"),
+            vlan_priority=entry.get("vlan_priority"),
+            gocb_ref=str(entry["gocb_ref"]),
+            dat_set=str(entry["dat_set"]),
+            go_id=str(entry["go_id"]),
+            ttl=int(entry.get("ttl", 5000)),
+            conf_rev=int(entry.get("conf_rev", 1)),
+            simulation=bool(entry.get("simulation", False)),
+            nds_com=bool(entry.get("nds_com", False)),
+            all_data=_parse_all_data(entry.get("all_data", [])),
+            st_num=int(entry.get("st_num", 1)),
+            sq_num=int(entry.get("sq_num", 0)),
+            next_send_time=time.monotonic(),
+            current_interval_ms=float(max(self.IEC_MIN_MS, 1)),
+        )
+
     def restart_from_recent(self, hist_id: str) -> bool:
         """Restart a stream from the recent ones."""
         with self._streams_lock:
@@ -309,32 +421,13 @@ class GooseService:
                 if s_active.gocb_ref == gref:
                     return False
 
-            now = time.monotonic()
-            all_data = _parse_all_data(entry.get("all_data", []))
-            s = GooseStream(
-                # New stream, new internal id.
-                id=str(uuid.uuid4()),
-                iface=str(entry["iface"]),
-                src_mac=str(entry["src_mac"]),
-                dst_mac=str(entry["dst_mac"]),
-                app_id=int(entry["app_id"]),
-                vlan_id=entry.get("vlan_id"),
-                vlan_priority=entry.get("vlan_priority"),
-                gocb_ref=str(entry["gocb_ref"]),
-                dat_set=str(entry["dat_set"]),
-                go_id=str(entry["go_id"]),
-                ttl=int(entry.get("ttl", 5000)),
-                conf_rev=int(entry.get("conf_rev", 1)),
-                simulation=bool(entry.get("simulation", False)),
-                nds_com=bool(entry.get("nds_com", False)),
-                all_data=all_data,
-                st_num=int(entry.get("st_num", 1)),
-                sq_num=int(entry.get("sq_num", 0)),
-                next_send_time=now,
-                current_interval_ms=float(max(self.IEC_MIN_MS, 1)),
-            )
+            try:
+                s = self._stream_from_saved(entry, stream_id=str(uuid.uuid4()))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"recent stream {hist_id}: invalid data ({exc!r})") from exc
             s.new_state(float(max(self.IEC_MIN_MS, 1)))  # t is now: publish it as a new state
             self._streams[s.id] = s
+        self._wake.set()
 
         self._save_state()
         return True
@@ -349,6 +442,10 @@ class GooseService:
         Call it outside `_streams_lock`: it takes the lock to copy the state,
         then writes to disk outside the critical section.
         """
+        with self._save_lock:
+            self._write_state()
+
+    def _write_state(self) -> None:
         try:
             with self._streams_lock:
                 streams = [_stream_to_dict(s) for s in self._streams.values()]
@@ -357,12 +454,7 @@ class GooseService:
                 (self._streams_path, {"streams": streams}),
                 (self._recents_path, {"recents": recent}),
             ]:
-                tmp_path = path.with_suffix(path.suffix + ".tmp")
-                tmp_path.write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                tmp_path.replace(path)
+                state_file.write_json(path, payload)
         except (OSError, TypeError, ValueError) as e:
             log.error(f"[GOOSE] Cannot save the state: {e}")
 
@@ -372,59 +464,35 @@ class GooseService:
         Each reloaded stream is a new state, saved at once: the next restart
         counts from its stNum.
         """
-        streams_data: List[Any] = []
-        recent_data: List[Any] = []
         complete = True  # everything on disk was read
-        if self._streams_path.exists():
-            try:
-                raw = json.loads(self._streams_path.read_text(encoding="utf-8"))
-                streams_data = raw.get("streams") or []
-            except (OSError, json.JSONDecodeError, AttributeError) as e:
-                log.warning(f"[GOOSE] Cannot load {self._streams_path}: {e}")
-                complete = False
-        if self._recents_path.exists():
-            try:
-                raw = json.loads(self._recents_path.read_text(encoding="utf-8"))
-                recent_data = raw.get("recents") or raw.get("recent") or []
-            except (OSError, json.JSONDecodeError, AttributeError) as e:
-                log.warning(f"[GOOSE] Cannot load {self._recents_path}: {e}")
-                complete = False
-        now = time.monotonic()
+
+        def saved(path: Path, *keys: str) -> List[Any]:
+            nonlocal complete
+            if not path.exists():
+                return []
+            content = state_file.read_json(path)
+            entries = next((content[k] for k in keys if content.get(k)), []) if isinstance(content, dict) else None
+            if isinstance(entries, list):
+                return entries
+            complete = False
+            return []
+
+        streams_data = saved(self._streams_path, "streams")
+        recent_data = saved(self._recents_path, "recents", "recent")
+        skipped = False
 
         with self._streams_lock:
             self._streams.clear()
             self._recent = []
             for item in streams_data:
                 try:
-                    all_data = _parse_all_data(item.get("all_data", []))
-                    s = GooseStream(
-                        id=str(item["id"]),
-                        iface=str(item["iface"]),
-                        src_mac=str(item["src_mac"]),
-                        dst_mac=str(item["dst_mac"]),
-                        app_id=int(item["app_id"]),
-                        vlan_id=item.get("vlan_id"),
-                        vlan_priority=item.get("vlan_priority"),
-                        gocb_ref=str(item["gocb_ref"]),
-                        dat_set=str(item["dat_set"]),
-                        go_id=str(item["go_id"]),
-                        ttl=int(item.get("ttl", 5000)),
-                        conf_rev=int(item.get("conf_rev", 1)),
-                        simulation=bool(item.get("simulation", False)),
-                        nds_com=bool(item.get("nds_com", False)),
-                        all_data=all_data,
-                        st_num=int(item.get("st_num", 1)),
-                        sq_num=int(item.get("sq_num", 0)),
-                        next_send_time=now,
-                        current_interval_ms=float(max(self.IEC_MIN_MS, 1)),
-                    )
+                    s = self._stream_from_saved(item, stream_id=str(item["id"]))
                     # Restarted publisher: new t, so a new state (stNum + 1, sqNum 0).
                     s.new_state(float(max(self.IEC_MIN_MS, 1)))
                     self._streams[s.id] = s
-                except (KeyError, TypeError, ValueError) as e:
+                except (AttributeError, KeyError, TypeError, ValueError) as e:
                     log.warning(f"[GOOSE] Stream entry skipped (invalid data): {e}")
-                    complete = False
-                    continue
+                    skipped = True
 
             # Reload the recent streams as they are (converted only when one
             # is restarted).
@@ -439,17 +507,41 @@ class GooseService:
                 for s in list(self._streams.values())[:10]:
                     self._recent.append(_stream_to_dict(s))
 
+        if skipped:
+            state_file.keep_copy(self._streams_path)
         # Saving would erase from the files what could not be read.
-        if complete and self._streams:
+        if complete and not skipped and self._streams:
             self._save_state()
 
     def _sender_loop(self) -> None:
-        while not self._stop.wait(0.01):
+        """Send what is due, then sleep until the next frame, or until a change wakes the thread."""
+        while not self._stop.is_set():
             for s, pdu in self._due_frames(time.monotonic()):
                 try:
                     self._send_one(s, pdu)
+                    error = None
                 except Exception as e:
-                    log.warning(f"[GOOSE] Cannot send stream {s.id}: {e}")
+                    error = str(e) or type(e).__name__
+                if error != s.last_error:  # once, then silence until it changes: a stream retries every 2 s
+                    if error is not None:
+                        log.warning(f"[GOOSE] Cannot send stream {s.id} on {s.iface}: {error}")
+                    else:
+                        log.info(f"[GOOSE] Stream {s.id} is sent again on {s.iface}")
+                    s.last_error = error
+            self._wake.wait(self._seconds_to_next_frame(time.monotonic()))
+            self._wake.clear()  # before the next _due_frames, which sees every change made until then
+
+    def _seconds_to_next_frame(self, now: float) -> float:
+        with self._streams_lock:
+            due = min((s.next_send_time for s in self._streams.values()), default=now + 1.0)
+        return max(0.0, min(due - now, 1.0))
+
+    def _max_interval_ms(self, s: GooseStream) -> float:
+        """Slowest retransmission: 2 s, and at least two messages per timeAllowedtoLive.
+
+        With a longer interval the subscribers would declare the stream lost between two messages.
+        """
+        return max(float(self.IEC_MIN_MS), min(float(self.IEC_MAX_MS), s.ttl / 2.0))
 
     def _due_frames(self, now: float) -> List[tuple[GooseStream, GoosePDU]]:
         """Build the PDUs due at ``now`` and advance sqNum and the schedule.
@@ -464,29 +556,18 @@ class GooseService:
                     continue
                 frames.append((s, s.to_pdu()))
                 s.sq_num = (s.sq_num + 1) & 0xFFFFFFFF or 1  # 0 only right after a state change
-                s.next_send_time = now + s.current_interval_ms / 1000.0
-                s.current_interval_ms = min(s.current_interval_ms * 2.0, float(self.IEC_MAX_MS))
+                interval_ms = min(s.current_interval_ms, self._max_interval_ms(s))
+                s.next_send_time = now + interval_ms / 1000.0
+                s.current_interval_ms = interval_ms * 2.0
         return frames
 
     def _send_one(self, s: GooseStream, pdu: Optional[GoosePDU] = None) -> None:
-        if pdu is None:
-            pdu = s.to_pdu()
-        raw = _build_frame(
-            dst_mac=s.dst_mac,
-            src_mac=s.src_mac,
-            app_id=s.app_id,
-            pdu=pdu,
-            vlan_id=s.vlan_id,
-            vlan_priority=s.vlan_priority,
-        )
-        from scapy.all import sendp  # type: ignore[import-untyped]
-
-        sendp(raw, iface=s.iface, count=1, inter=0.0, verbose=False)
+        self._sender.send(s.iface, _stream_frame(s, pdu))
 
     def start(self) -> None:
         self.start_sender_only()
         handler = make_unified_handler(self)
-        self._http_server = HTTPServer((self.host, self.port), handler)
+        self._http_server = http_json.Server((self.host, self.port), handler)
 
         def run_server() -> None:
             assert self._http_server is not None
@@ -503,24 +584,33 @@ class GooseService:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
+        if self._sender_thread is not None:
+            self._sender_thread.join(timeout=2.0)
+            self._sender_thread = None
+        self._sender.close()
         if self._http_server:
             self._http_server.shutdown()
+            self._http_server.server_close()
             self._http_server = None
 
 
 def _handle_api(service: GooseService, path: str, method: str, body: Optional[bytes]) -> tuple[int, Dict[str, Any]]:
     try:
-        data = json.loads(body or "{}") if body else {}
-    except json.JSONDecodeError:
+        data = json.loads(body) if body else {}
+    except ValueError:  # malformed JSON or UTF-8
         return 400, {"error": "Invalid JSON"}
+    if not isinstance(data, dict):
+        return 400, {"error": "a JSON object is expected"}
+    try:
+        return _route_api(service, path, method, data)
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
 
+
+def _route_api(service: GooseService, path: str, method: str, data: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
     if path == "/streams" and method == "POST":
-        required = ["iface", "src_mac", "dst_mac", "app_id", "gocb_ref", "dat_set", "go_id"]
-        for k in required:
-            if k not in data:
-                return 400, {"error": f"Missing field: {k}"}
-        s = service.add_stream(data)
-        return 201, _stream_to_dict(s)
+        return 201, _stream_to_api(service.add_stream(data))
 
     if path.startswith("/streams/") and path != "/streams/":
         stream_id = path.split("/", 2)[2].rstrip("/")
@@ -528,12 +618,12 @@ def _handle_api(service: GooseService, path: str, method: str, body: Optional[by
             s = service.get_stream(stream_id)
             if s is None:
                 return 404, {"error": "Not found"}
-            return 200, _stream_to_dict(s)
+            return 200, _stream_to_api(s)
         if method == "PATCH":
             s = service.modify_stream(stream_id, data)
             if s is None:
                 return 404, {"error": "Not found"}
-            return 200, _stream_to_dict(s)
+            return 200, _stream_to_api(s)
         if method == "DELETE":
             ok = service.delete_stream(stream_id)
             if not ok:
@@ -542,7 +632,7 @@ def _handle_api(service: GooseService, path: str, method: str, body: Optional[by
 
     if path == "/streams" and method == "GET":
         streams = service.list_streams()
-        return 200, {"streams": [_stream_to_dict(s) for s in streams]}
+        return 200, {"streams": [_stream_to_api(s) for s in streams]}
 
     if path == "/recent" and method == "GET":
         recent = service.list_recent()
@@ -561,99 +651,46 @@ def _handle_api(service: GooseService, path: str, method: str, body: Optional[by
     return 404, {"error": "Not found"}
 
 
+_TO_STREAMS = (303, "", "text/html; charset=utf-8", {"Location": "/streams"})
+
+
+def _html(text: str, status: int = 200) -> tuple:
+    return status, text, "text/html; charset=utf-8"
+
+
 def make_unified_handler(service: GooseService) -> type:
     """One handler: API under /api/*, web UI at the root."""
 
     class UnifiedHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # type: ignore[override]
-            parsed = urlparse(self.path)
-            path = parsed.path or "/"
-
-            if path.startswith("/api"):
-                self._dispatch_api(path)
-                return
-
-            if path == "/" or path == "/streams":
-                self._render_streams_list()
-            elif path.startswith("/streams/") and path.endswith("/edit"):
-                # /streams/<id>/edit
-                parts = path.split("/")
-                if len(parts) >= 3 and parts[2]:
-                    stream_id = parts[2]
-                    self._render_edit(stream_id)
-                else:
-                    self._send_not_found()
+        def _handle(self) -> None:
+            path = urlparse(self.path).path or "/"
+            if path.startswith("/api/"):
+                http_json.serve(self, lambda body: _handle_api(service, path[4:], self.command, body))
             else:
-                self._send_not_found()
+                http_json.serve(self, lambda body: self._page(path, body))
 
-        def do_POST(self) -> None:  # type: ignore[override]
-            parsed = urlparse(self.path)
-            path = parsed.path or "/"
+        do_GET = do_POST = do_PATCH = do_DELETE = _handle
 
-            if path.startswith("/api"):
-                self._dispatch_api(path)
-                return
+        def _page(self, path: str, body: Optional[bytes]) -> tuple:
+            if self.command == "GET" and path in ("/", "/streams"):
+                return self._streams_page()
+            parts = path.strip("/").split("/")
+            if len(parts) == 3:
+                kind, stream_id, action = parts
+                if self.command == "GET" and (kind, action) == ("streams", "edit"):
+                    return self._edit_page(stream_id)
+                if self.command == "POST":
+                    if (kind, action) == ("streams", "edit"):
+                        return self._save(stream_id, parse_qs((body or b"").decode("utf-8", "replace")))
+                    if (kind, action) == ("streams", "delete"):
+                        service.delete_stream(stream_id)
+                        return _TO_STREAMS
+                    if (kind, action) == ("recent", "restart"):
+                        service.restart_from_recent(stream_id)
+                        return _TO_STREAMS
+            return _html("<h1>404 Not Found</h1>", 404)
 
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length) if length else b""
-            data = parse_qs(body.decode("utf-8")) if body else {}
-
-            if path.startswith("/streams/") and path.endswith("/edit"):
-                parts = path.split("/")
-                if len(parts) >= 3 and parts[2]:
-                    stream_id = parts[2]
-                    self._handle_edit_post(stream_id, data)
-                    return
-            elif path.startswith("/streams/") and path.endswith("/delete"):
-                parts = path.split("/")
-                if len(parts) >= 3 and parts[2]:
-                    stream_id = parts[2]
-                    service.delete_stream(stream_id)
-                    self._redirect("/streams")
-                    return
-            elif path.startswith("/recent/") and path.endswith("/restart"):
-                parts = path.split("/")
-                if len(parts) >= 3 and parts[2]:
-                    hist_id = parts[2]
-                    service.restart_from_recent(hist_id)
-                    self._redirect("/streams")
-                    return
-
-            self._send_not_found()
-
-        def do_PATCH(self) -> None:  # type: ignore[override]
-            parsed = urlparse(self.path)
-            path = parsed.path or "/"
-            if path.startswith("/api"):
-                self._dispatch_api(path)
-            else:
-                self._send_not_found()
-
-        def do_DELETE(self) -> None:  # type: ignore[override]
-            parsed = urlparse(self.path)
-            path = parsed.path or "/"
-            if path.startswith("/api"):
-                self._dispatch_api(path)
-            else:
-                self._send_not_found()
-
-        def _dispatch_api(self, path: str) -> None:
-            api_path = path[4:] or "/"
-            body = None
-            if self.command in ("POST", "PATCH"):
-                length = int(self.headers.get("Content-Length", 0))
-                if length:
-                    body = self.rfile.read(length)
-            status, result = _handle_api(service, api_path, self.command, body)
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            if status != 204:
-                self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
-
-        # --- Helpers HTML ---
-
-        def _render_streams_list(self) -> None:
+        def _streams_page(self) -> tuple:
             streams = service.list_streams()
             recent = service.list_recent()
 
@@ -796,13 +833,12 @@ def make_unified_handler(service: GooseService) -> type:
 </body>
 </html>
 """
-            self._send_html(html)
+            return _html(html)
 
-        def _render_edit(self, stream_id: str) -> None:
+        def _edit_page(self, stream_id: str) -> tuple:
             s = service.get_stream(stream_id)
             if s is None:
-                self._send_not_found()
-                return
+                return _html("<h1>404 Not Found</h1>", 404)
 
             all_data_json = json.dumps(_stream_to_dict(s)["all_data"], ensure_ascii=False, indent=2)
             _e = html_module.escape
@@ -872,44 +908,20 @@ def make_unified_handler(service: GooseService) -> type:
 </body>
 </html>
 """
-            self._send_html(html)
+            return _html(html)
 
-        def _handle_edit_post(self, stream_id: str, data: Dict[str, List[str]]) -> None:
-            updates: Dict[str, Any] = {}
-            ttl_vals = data.get("ttl")
-            if ttl_vals and ttl_vals[0].strip():
-                try:
-                    updates["ttl"] = int(ttl_vals[0].strip())
-                except ValueError:
-                    pass
-
-            all_data_vals = data.get("all_data_json")
-            if all_data_vals and all_data_vals[0].strip():
-                try:
-                    updates["all_data"] = json.loads(all_data_vals[0])
-                except json.JSONDecodeError:
-                    # Ignore bad JSON rather than failing the request.
-                    pass
-
-            if updates:
-                service.modify_stream(stream_id, updates)
-            self._redirect("/streams")
-
-        def _send_html(self, html: str, status: int = 200) -> None:
-            data = html.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def _redirect(self, location: str) -> None:
-            self.send_response(303)
-            self.send_header("Location", location)
-            self.end_headers()
-
-        def _send_not_found(self) -> None:
-            self._send_html("<h1>404 Not Found</h1>", status=404)
+        def _save(self, stream_id: str, form: Dict[str, List[str]]) -> tuple:
+            try:
+                updates: Dict[str, Any] = {}
+                if form.get("ttl"):
+                    updates["ttl"] = int(form["ttl"][0])
+                if form.get("all_data_json"):
+                    updates["all_data"] = json.loads(form["all_data_json"][0])
+                if updates:
+                    service.modify_stream(stream_id, updates)
+            except ValueError as exc:  # malformed JSON too
+                return _html(f"<h1>Invalid value</h1><p>{html_module.escape(str(exc))}</p>", 400)
+            return _TO_STREAMS
 
         def log_message(self, format: str, *args: Any) -> None:  # type: ignore[override]
             pass

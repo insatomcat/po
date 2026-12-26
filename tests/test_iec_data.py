@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from datetime import datetime, timezone
 
@@ -15,6 +16,7 @@ from iec_data import (
     BitStringData,
     BoolData,
     FloatData,
+    IECData,
     IntData,
     MmsStringData,
     OctetStringData,
@@ -134,7 +136,6 @@ def test_json_mapping() -> None:
             {"array": [1]},
         ]
     }
-    # Non-negative ints come back as UIntData: the JSON form loses signedness.
     back = iec_data_from_json(as_json)
     assert back == StructureData(
         [
@@ -169,3 +170,34 @@ def test_float32_decodes_to_shortest_decimal() -> None:
 def test_utc_time_quality_round_trip() -> None:
     value = TimestampData(datetime(2026, 1, 1, 0, 0, 0, 123456, tzinfo=timezone.utc), quality=0x2A)
     assert decode_iec_data_at(encode_iec_data(value), 0)[0] == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        IntData(0), IntData(5), IntData(-5), UIntData(5), BoolData(False), FloatData(1.5), VisibleStringData("abc"),
+        TimestampData(datetime(2026, 1, 1, 12, 30, tzinfo=timezone.utc)), RawData(0x91, b"\x01"),
+        StructureData([IntData(1), ArrayData([UIntData(1)])]),
+    ],
+)
+def test_json_round_trip_keeps_the_type(value: IECData) -> None:
+    assert iec_data_from_json(json.loads(json.dumps(iec_data_to_json(value)))) == value
+
+
+def test_json_times() -> None:
+    noon = TimestampData(datetime(2026, 1, 1, 12, tzinfo=timezone.utc))
+    for text in ("2026-01-01T12:00:00Z", "2026-01-01T12:00:00", "2026-01-01T13:00:00+01:00"):
+        assert iec_data_from_json({"utc-time": text}) == noon
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None, {}, {"unknown": 1}, {"int": True}, {"int": "5"}, {"uint": -1}, {"utc-time": "noon"}, {"structure": 5},
+        {"bit-string": "0"}, {"bit-string": "00", "unused": 8}, {"octet-string": 5}, ["raw", "x", "00"],
+        [1, None],
+    ],
+)
+def test_json_values_that_stand_for_nothing(value: object) -> None:
+    with pytest.raises(ValueError):
+        iec_data_from_json(value)
