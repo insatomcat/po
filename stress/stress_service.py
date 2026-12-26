@@ -5,8 +5,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import logging
 import os
+import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -16,7 +20,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import state_file
+
 from . import remote_ops
+
+log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent
 HOSTS_PATH = ROOT / "hosts.json"
@@ -28,6 +36,10 @@ DEFAULT_HOSTS = [
 ]
 
 HISTORY_MAX = 120
+
+# ssh takes a word that begins with a dash for an option.
+_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@\\-]*")
+_HOST_RE = re.compile(r"[A-Za-z0-9_:\[][A-Za-z0-9_.:%\[\]-]*")
 
 
 def session_key(user: str, host: str, port: int) -> str:
@@ -91,35 +103,57 @@ def is_local_host(host: str) -> bool:
     return False
 
 
-def _load_hosts() -> list[dict[str, Any]]:
+def _clean_host(item: Any) -> dict[str, Any] | None:
+    """A saved node from its JSON; None without an address, ValueError when a field is wrong."""
+    if not isinstance(item, dict):
+        raise ValueError("a node must be a JSON object")
+    host = str(item.get("host") or "").strip()
+    if not host:
+        return None
+    name = str(item.get("name") or host).strip() or host
+    user = str(item.get("user") or "root").strip() or "root"
+    port = check_target(host, item.get("port"), user)
+    return {
+        "id": str(item.get("id") or name).strip() or name,
+        "name": name,
+        "host": host,
+        "port": port,
+        "user": user,
+        "identity": str(item.get("identity") or "").strip(),
+    }
+
+
+def check_target(host: str, port: Any, user: str) -> int:
+    """The port as a number; ValueError when ssh could not take this target."""
+    if not _HOST_RE.fullmatch(host):
+        raise ValueError(f"invalid node address: {host!r}")
+    if not _USER_RE.fullmatch(user):
+        raise ValueError(f"invalid user name: {user!r}")
     try:
-        data = json.loads(HOSTS_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, list) and data:
-            clean = []
-            for item in data:
-                if not isinstance(item, dict):
-                    continue
-                host = str(item.get("host") or "").strip()
-                if not host:
-                    continue
-                clean.append({
-                    "id": str(item.get("id") or host),
-                    "name": str(item.get("name") or host),
-                    "host": host,
-                    "port": int(item.get("port") or 22),
-                    "user": str(item.get("user") or "root"),
-                    "identity": str(item.get("identity") or ""),
-                })
-            if clean:
-                return clean
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    return [dict(h) for h in DEFAULT_HOSTS]
+        number = int(port or 22)
+    except (TypeError, ValueError):
+        number = 0
+    if not 1 <= number <= 65535:
+        raise ValueError(f"invalid port: {port!r}")
+    return number
 
 
-def _save_hosts(hosts: list[dict[str, Any]]) -> None:
-    HOSTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    HOSTS_PATH.write_text(json.dumps(hosts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def _load_hosts() -> list[dict[str, Any]]:
+    data = state_file.read_json(HOSTS_PATH, [])
+    clean = []
+    skipped = not isinstance(data, list)
+    for item in data if isinstance(data, list) else []:
+        try:
+            host = _clean_host(item)
+        except ValueError as exc:
+            log.warning(f"[stress] Node of {HOSTS_PATH.name} skipped: {exc}")
+            skipped = True
+            continue
+        if host:
+            clean.append(host)
+    if skipped:
+        state_file.keep_copy(HOSTS_PATH)
+    return clean or [dict(h) for h in DEFAULT_HOSTS]
 
 
 def _pct(prev: tuple[int, int] | None, cur: tuple[int, int]) -> float | None:
@@ -173,43 +207,37 @@ class StressSession:
     log_tail: str = ""
     connected_at: float = 0.0
     last_stats_at: float = 0.0
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)  # one operation at a time
+
+
+# Two sessions may both be this machine (localhost and its name).
+_LOCAL_LOCK = threading.Lock()
 
 
 class StressManager:
     def __init__(self) -> None:
+        # Guards the fields below, never held during an operation: a node that does
+        # not answer must not stop the others. When both are needed, a session's lock first.
         self._lock = threading.RLock()
         self._sessions: dict[str, StressSession] = {}
         self._hosts = _load_hosts()
         self._current_key: str | None = None
-        self._askpass_dir: str | None = None
+        self._private_dir: Path | None = None  # askpass script and ssh sockets, mode 0700
 
     def hosts(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(h) for h in self._hosts]
 
     def save_hosts(self, hosts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        clean: list[dict[str, Any]] = []
-        for item in hosts:
-            if not isinstance(item, dict):
-                continue
-            host = str(item.get("host") or "").strip()
-            if not host:
-                continue
-            name = str(item.get("name") or host).strip() or host
-            hid = str(item.get("id") or name).strip() or name
-            clean.append({
-                "id": hid,
-                "name": name,
-                "host": host,
-                "port": int(item.get("port") or 22),
-                "user": str(item.get("user") or "root").strip() or "root",
-                "identity": str(item.get("identity") or "").strip(),
-            })
+        clean = [h for h in map(_clean_host, hosts) if h]
         if not clean:
             clean = [dict(h) for h in DEFAULT_HOSTS]
         with self._lock:
             self._hosts = clean
-            _save_hosts(clean)
+            try:
+                state_file.write_json(HOSTS_PATH, clean)
+            except OSError as exc:
+                log.error(f"[stress] Cannot save {HOSTS_PATH}: {exc}")
             return [dict(h) for h in self._hosts]
 
     def _ssh_base(self, sess: StressSession, *, master: bool = False) -> list[str]:
@@ -229,19 +257,24 @@ class StressManager:
             cmd += ["-i", sess.identity, "-o", "IdentitiesOnly=yes"]
         if not sess.password:
             cmd += ["-o", "BatchMode=yes"]
-        cmd.append(f"{sess.user}@{sess.host}")
+        cmd += ["--", f"{sess.user}@{sess.host}"]
         return cmd
+
+    def _dir(self) -> Path:
+        with self._lock:
+            if self._private_dir is None:
+                self._private_dir = Path(tempfile.mkdtemp(prefix="po-stress-"))
+            return self._private_dir
 
     def _ssh_env(self, sess: StressSession) -> dict[str, str]:
         env = os.environ.copy()
         if not sess.password:
             return env
-        if self._askpass_dir is None:
-            self._askpass_dir = tempfile.mkdtemp(prefix="po-stress-askpass-")
-            script = Path(self._askpass_dir) / "askpass"
+        script = self._dir() / "askpass"
+        if not script.exists():
             script.write_text("#!/bin/sh\nprintf '%s\\n' \"$PO_SSH_PASS\"\n", encoding="utf-8")
             script.chmod(0o700)
-        env["SSH_ASKPASS"] = str(Path(self._askpass_dir) / "askpass")
+        env["SSH_ASKPASS"] = str(script)
         env["SSH_ASKPASS_REQUIRE"] = "force"
         env["PO_SSH_PASS"] = sess.password
         env.setdefault("DISPLAY", ":0")
@@ -251,10 +284,10 @@ class StressManager:
         if sess.local:
             return
         if not sess.control_path:
-            safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in sess.key)
-            sess.control_path = str(Path(tempfile.gettempdir()) / f"po-stress-{safe}.sock")
+            # Short: a socket path has about 100 characters at most.
+            sess.control_path = str(self._dir() / f"{hashlib.sha256(sess.key.encode()).hexdigest()[:16]}.sock")
         check = subprocess.run(
-            ["ssh", "-O", "check", "-S", sess.control_path, f"{sess.user}@{sess.host}"],
+            ["ssh", "-O", "check", "-S", sess.control_path, "--", f"{sess.user}@{sess.host}"],
             capture_output=True,
             text=True,
         )
@@ -277,7 +310,7 @@ class StressManager:
         if sess.local or not sess.control_path:
             return
         subprocess.run(
-            ["ssh", "-O", "exit", "-S", sess.control_path, f"{sess.user}@{sess.host}"],
+            ["ssh", "-O", "exit", "-S", sess.control_path, "--", f"{sess.user}@{sess.host}"],
             capture_output=True,
             text=True,
         )
@@ -288,7 +321,11 @@ class StressManager:
 
     def _run_ops(self, sess: StressSession, op: str, spec: dict[str, Any] | None = None) -> dict[str, Any]:
         if sess.local:
-            return remote_ops.dispatch(op, spec or {})
+            with _LOCAL_LOCK:
+                data = remote_ops.dispatch(op, spec or {})
+            if data.get("error"):
+                raise RuntimeError(str(data["error"]))
+            return data
         self._ensure_master(sess)
         args = [op]
         if spec:
@@ -498,30 +535,45 @@ class StressManager:
             })
         return out
 
-    def status(self, key: str | None = None) -> dict[str, Any]:
+    def _find(self, key: str | None) -> StressSession | None:
         with self._lock:
             k = key or self._current_key
-            sess = self._sessions.get(k) if k else None
-            if sess and sess.connected:
-                try:
-                    data = self._run_ops(sess, "stats")
-                    sess.log_tail = str(data.get("log_tail") or "")
-                    sess.running = bool(data.get("running"))
-                    sess.stress = data.get("stress") if isinstance(data.get("stress"), dict) else None
-                    sess.last_error = None
-                    self._ingest_counters(
-                        sess,
-                        list(data.get("cpus") or []),
-                        data.get("local_time") or time.time(),
-                        data.get("sys") if isinstance(data.get("sys"), dict) else None,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    sess.last_error = str(exc)
-            return {
+            return self._sessions.get(k) if k else None
+
+    def _answer(self, sess: StressSession | None, error: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            answer = {
                 "current": self._public_session(sess) if sess else None,
                 "sessions": self._summaries(),
                 "hosts": [dict(h) for h in self._hosts],
             }
+        return {"error": error, **answer} if error else answer
+
+    def _read_stats(self, sess: StressSession) -> None:
+        data = self._run_ops(sess, "stats")
+        sess.log_tail = str(data.get("log_tail") or "")
+        sess.running = bool(data.get("running"))
+        sess.stress = data.get("stress") if isinstance(data.get("stress"), dict) else None
+        self._ingest_counters(
+            sess,
+            list(data.get("cpus") or []),
+            data.get("local_time") or time.time(),
+            data.get("sys") if isinstance(data.get("sys"), dict) else None,
+        )
+
+    def status(self, key: str | None = None) -> dict[str, Any]:
+        sess = self._find(key)
+        # A page polls every second or so: one that finds the node busy gets the last known state.
+        if sess and sess.connected and sess.lock.acquire(blocking=False):
+            try:
+                if sess.connected:
+                    self._read_stats(sess)
+                    sess.last_error = None
+            except Exception as exc:  # noqa: BLE001
+                sess.last_error = str(exc)
+            finally:
+                sess.lock.release()
+        return self._answer(sess)
 
     def connect(
         self,
@@ -534,146 +586,104 @@ class StressManager:
         name: str = "",
         force_ssh: bool = False,
     ) -> dict[str, Any]:
+        """Open a session; ValueError when the target is not valid."""
         host = (host or "").strip()
         if not host:
-            return {"error": "Node address required"}
+            raise ValueError("Node address required")
         user = (user or "root").strip() or "root"
-        port = int(port or 22)
+        port = check_target(host, port, user)
         key = session_key(user, host, port)
+        local = not force_ssh and is_local_host(host)  # may ask the DNS
         with self._lock:
             sess = self._sessions.get(key)
             if sess is None:
-                sess = StressSession(
-                    key=key,
-                    name=(name or host).strip() or host,
-                    host=host,
-                    port=port,
-                    user=user,
-                    identity=(identity or "").strip(),
-                    password=password or "",
-                    local=False if force_ssh else is_local_host(host),
-                )
+                sess = StressSession(key=key, name=host, host=host, port=port, user=user, local=local)
                 self._sessions[key] = sess
-            else:
-                sess.identity = (identity or "").strip() or sess.identity
-                if password:
-                    sess.password = password
-                if name:
-                    sess.name = name
             self._current_key = key
+        with sess.lock:
+            sess.identity = (identity or "").strip() or sess.identity
+            sess.password = password or sess.password
+            sess.name = name.strip() or sess.name
             try:
                 data = self._run_ops(sess, "probe")
             except Exception as exc:  # noqa: BLE001
                 sess.connected = False
                 sess.last_error = str(exc)
                 self._close_master(sess)
-                return {"error": str(exc), "current": self._public_session(sess), "sessions": self._summaries(), "hosts": [dict(h) for h in self._hosts]}
+                return self._answer(sess, str(exc))
             self._apply_probe(sess, data)
             try:
                 time.sleep(0.3)
-                stats = self._run_ops(sess, "stats")
-                sess.log_tail = str(stats.get("log_tail") or "")
-                sess.running = bool(stats.get("running"))
-                sess.stress = stats.get("stress") if isinstance(stats.get("stress"), dict) else sess.stress
-                self._ingest_counters(
-                    sess,
-                    list(stats.get("cpus") or []),
-                    stats.get("local_time") or time.time(),
-                    stats.get("sys") if isinstance(stats.get("sys"), dict) else None,
-                )
-            except Exception:
-                pass
-            return {
-                "current": self._public_session(sess),
-                "sessions": self._summaries(),
-                "hosts": [dict(h) for h in self._hosts],
-            }
+                self._read_stats(sess)
+            except Exception as exc:  # noqa: BLE001 - the next poll tells
+                log.warning(f"[stress] {key}: {exc}")
+        return self._answer(sess)
+
+    def _operate(self, key: str | None, op: str, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+        sess = self._find(key)
+        if sess is None:
+            return {"error": "No node connected"}
+        with sess.lock:
+            if not sess.connected:
+                return {"error": "No node connected"}
+            try:
+                data = self._run_ops(sess, op, spec)
+            except Exception as exc:  # noqa: BLE001
+                sess.last_error = str(exc)
+                return self._answer(sess, str(exc))
+            sess.running = op == "start"
+            sess.stress = data if op == "start" else None
+            sess.last_error = None
+        return self._answer(sess)
 
     def start(self, spec: dict[str, Any], key: str | None = None) -> dict[str, Any]:
-        with self._lock:
-            k = key or self._current_key
-            sess = self._sessions.get(k) if k else None
-            if not sess or not sess.connected:
-                return {"error": "No node connected"}
-            try:
-                data = self._run_ops(sess, "start", spec)
-            except Exception as exc:  # noqa: BLE001
-                sess.last_error = str(exc)
-                return {"error": str(exc), "current": self._public_session(sess), "sessions": self._summaries(), "hosts": [dict(h) for h in self._hosts]}
-            if data.get("error"):
-                sess.last_error = str(data["error"])
-                return {"error": str(data["error"]), "current": self._public_session(sess), "sessions": self._summaries(), "hosts": [dict(h) for h in self._hosts]}
-            sess.running = True
-            sess.stress = data
-            sess.last_error = None
-            return {
-                "current": self._public_session(sess),
-                "sessions": self._summaries(),
-                "hosts": [dict(h) for h in self._hosts],
-            }
+        return self._operate(key, "start", spec)
 
     def stop(self, key: str | None = None) -> dict[str, Any]:
-        with self._lock:
-            k = key or self._current_key
-            sess = self._sessions.get(k) if k else None
-            if not sess or not sess.connected:
-                return {"error": "No node connected"}
-            try:
-                self._run_ops(sess, "stop")
-            except Exception as exc:  # noqa: BLE001
-                sess.last_error = str(exc)
-                return {"error": str(exc), "current": self._public_session(sess), "sessions": self._summaries(), "hosts": [dict(h) for h in self._hosts]}
-            sess.running = False
-            sess.stress = None
-            sess.last_error = None
-            return {
-                "current": self._public_session(sess),
-                "sessions": self._summaries(),
-                "hosts": [dict(h) for h in self._hosts],
-            }
+        return self._operate(key, "stop")
 
     def disconnect(self, key: str | None = None, *, stop_stress: bool = False) -> dict[str, Any]:
         with self._lock:
             k = key or self._current_key
             sess = self._sessions.pop(k, None) if k else None
-            if sess:
-                if stop_stress:
-                    try:
-                        self._run_ops(sess, "stop")
-                    except Exception:
-                        pass
-                self._close_master(sess)
             if self._current_key == k:
                 self._current_key = next(iter(self._sessions), None)
-            current = self._sessions.get(self._current_key) if self._current_key else None
-            return {
-                "current": self._public_session(current) if current else None,
-                "sessions": self._summaries(),
-                "hosts": [dict(h) for h in self._hosts],
-            }
+        if sess:
+            self._close(sess, stop_stress=stop_stress)
+        return self._answer(self._find(None))
+
+    def _close(self, sess: StressSession, *, stop_stress: bool) -> None:
+        with sess.lock:
+            if stop_stress and sess.connected:
+                try:
+                    self._run_ops(sess, "stop")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(f"[stress] {sess.key}: stress-ng not stopped: {exc}")
+            sess.connected = False
+            self._close_master(sess)
 
     def select(self, key: str) -> dict[str, Any]:
         with self._lock:
             sess = self._sessions.get(key)
             if not sess:
-                return {"error": "Session inconnue"}
+                return {"error": "unknown session"}
             self._current_key = key
-            return {
-                "current": self._public_session(sess),
-                "sessions": self._summaries(),
-                "hosts": [dict(h) for h in self._hosts],
-            }
+        return self._answer(sess)
 
     def shutdown(self) -> None:
         with self._lock:
-            for sess in list(self._sessions.values()):
-                try:
-                    self._run_ops(sess, "stop")
-                except Exception:
-                    pass
-                self._close_master(sess)
+            sessions = list(self._sessions.values())
             self._sessions.clear()
             self._current_key = None
+        # Together: one that does not answer takes up to 25 s.
+        threads = [threading.Thread(target=self._close, args=(s,), kwargs={"stop_stress": True}) for s in sessions]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if self._private_dir is not None:
+            shutil.rmtree(self._private_dir, ignore_errors=True)
+            self._private_dir = None
 
 
 _MANAGER: StressManager | None = None

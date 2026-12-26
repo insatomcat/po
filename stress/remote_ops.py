@@ -16,16 +16,37 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-PID_FILE = Path("/tmp/po-stress-ng.pid")
-LOG_FILE = Path("/tmp/po-stress-ng.log")
-SPEC_FILE = Path("/tmp/po-stress-ng.spec.json")
-PERF_FILE = Path("/tmp/po-stress-perf.csv")
+
+def _work_dir() -> Path:
+    """Where the state of a running test is kept, out of the reach of the other users of the machine."""
+    if os.geteuid() == 0 and Path("/run").is_dir():
+        return Path("/run/po-stress")
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"po-stress-{os.geteuid()}"
+
+
+WORK_DIR = _work_dir()
+LOG_FILE = WORK_DIR / "stress-ng.log"
+SPEC_FILE = WORK_DIR / "spec.json"
+PERF_FILE = WORK_DIR / "perf.csv"
+
+
+def _check_work_dir(*, create: bool = False) -> None:
+    """OSError unless WORK_DIR is a directory of ours, closed to the others (in /tmp, anyone can make it first)."""
+    if create:
+        try:
+            os.mkdir(WORK_DIR, 0o700)
+        except FileExistsError:
+            pass
+    st = os.lstat(WORK_DIR)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError(f"{WORK_DIR} is not a private directory of this user")
 
 
 def parse_cpu_list(raw: str | None) -> list[int]:
@@ -182,7 +203,7 @@ def _parse_perf_csv(text: str) -> dict[str, float] | None:
 
 
 def _perf_open_hw(config: int, cpu: int) -> int | None:
-    """Ouvre un compteur PMU hardware (cache-misses / cache-references)."""
+    """Open a hardware PMU counter (cache-misses / cache-references)."""
     import ctypes
 
     class Attr(ctypes.Structure):
@@ -348,7 +369,7 @@ def _run(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
             timeout=timeout,
         )
     except FileNotFoundError:
-        return 127, "", f"{cmd[0]} introuvable"
+        return 127, "", f"{cmd[0]} not found"
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
     except OSError as exc:
@@ -622,14 +643,30 @@ def _discover_vms(online: list[int]) -> list[dict[str, Any]]:
     return vms
 
 
-def _pid_alive(pid: int) -> bool:
+def _process_start(pid: int) -> str | None:
+    """What tells a process from a later one with the same PID; None once it has ended, zombie included."""
     if pid <= 0:
-        return False
+        return None
+    try:
+        os.waitpid(pid, os.WNOHANG)  # started by this very process (local mode): nobody else reaps it
+    except OSError:
+        pass
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").rpartition(")")[2].split()
+        return None if fields[0] in "ZX" else fields[19]
+    except (OSError, IndexError):
+        if sys.platform.startswith("linux"):
+            return None
     try:
         os.kill(pid, 0)
     except OSError:
-        return False
-    return True
+        return None
+    return ""
+
+
+def _pid_alive(pid: int, start: str | None = None) -> bool:
+    now = _process_start(pid)
+    return now is not None and (not start or not now or now == start)
 
 
 def _self_allowed_cpus() -> set[int]:
@@ -706,97 +743,68 @@ def _wrap_isolated_cmd(cpu: int, inner: list[str], allowed: set[int]) -> list[st
     return [sea, f"po-stress-{cpu}", "exclusive_logical", "OTHER", "0", "--"] + _without_taskset(inner)
 
 
-def _kill_pid(pid: int) -> bool:
-    if not _pid_alive(pid):
-        return False
-    for sig in (signal.SIGTERM, signal.SIGINT):
+def _signal_group(pid: int, sig: int) -> bool:
+    for kill in (os.killpg, os.kill):
         try:
-            os.killpg(pid, sig)
+            kill(pid, sig)
+            return True
         except OSError:
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                return False
+            continue
+    return False
+
+
+def _kill_pid(pid: int, start: str | None = None) -> bool:
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
+        if not _pid_alive(pid, start):
+            return sig != signal.SIGTERM
+        if not _signal_group(pid, sig):
+            return False
         for _ in range(20):
-            if not _pid_alive(pid):
+            if not _pid_alive(pid, start):
                 return True
             time.sleep(0.05)
-        if not _pid_alive(pid):
-            return True
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            return False
-    return not _pid_alive(pid)
+    return not _pid_alive(pid, start)
 
 
 def _read_spec() -> dict[str, Any]:
     try:
+        _check_work_dir()
         data = json.loads(SPEC_FILE.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
 
 
-def _spec_pids(spec: dict[str, Any] | None) -> list[int]:
-    if not spec:
-        return []
-    raw = spec.get("pids") or ([spec["pid"]] if spec.get("pid") else [])
-    out: list[int] = []
-    for item in raw:
-        try:
-            pid = int(item)
-        except (TypeError, ValueError):
-            continue
-        if pid > 0 and pid not in out:
-            out.append(pid)
-    return out
+def _alive(spec: dict[str, Any], pids: list[int]) -> list[int]:
+    starts = spec.get("starts") or {}
+    return [p for p in pids if _pid_alive(p, starts.get(str(p)))]
 
 
 def _current_stress() -> dict[str, Any] | None:
     spec = _read_spec()
-    pids = _spec_pids(spec)
-    if not pids:
-        try:
-            pid = int(_read_text(PID_FILE) or "0")
-        except ValueError:
-            pid = 0
-        if pid:
-            pids = [pid]
-    alive = [p for p in pids if _pid_alive(p)]
-    if not alive:
-        return None
-    spec["pid"] = alive[0]
-    spec["pids"] = alive
-    return spec
+    alive = _alive(spec, [int(p) for p in spec.get("pids") or []])
+    if alive:
+        return {**spec, "pid": alive[0], "pids": alive}
+    if spec:  # ended by itself: perf goes with it
+        _stop_stress()
+    return None
 
 
 def _stop_stress() -> dict[str, Any]:
     spec = _read_spec()
-    pids = _spec_pids(spec)
-    if not pids:
-        try:
-            pid = int(_read_text(PID_FILE) or "0")
-        except ValueError:
-            pid = 0
-        if pid:
-            pids = [pid]
-    killed = [pid for pid in pids if _kill_pid(pid)]
-    try:
-        PID_FILE.unlink(missing_ok=True)
-    except OSError:
-        pass
-    try:
-        SPEC_FILE.unlink(missing_ok=True)
-    except OSError:
-        pass
-    try:
-        PERF_FILE.unlink(missing_ok=True)
-    except OSError:
-        pass
+    pids = _alive(spec, [int(p) for p in spec.get("pids") or []])
+    perf = _alive(spec, [int(spec["perf_pid"])] if spec.get("perf_pid") else [])
+    starts = spec.get("starts") or {}
+    killed = [pid for pid in pids + perf if _kill_pid(pid, starts.get(str(pid)))]
+    left = _alive(spec, pids)
+    if left:
+        return {"error": f"stress-ng does not stop (pid {', '.join(map(str, left))})"}
+    if spec:
+        for path in (SPEC_FILE, PERF_FILE):
+            try:
+                path.unlink()
+            except OSError:
+                pass
     return {"stopped": True, "killed": killed, "was_running": bool(pids)}
 
 
@@ -810,9 +818,10 @@ def _popen_detached(cmd: list[str]) -> subprocess.Popen:
 
 
 def _start_stress(spec: dict[str, Any]) -> dict[str, Any]:
-    existing = _current_stress()
-    if existing:
-        _stop_stress()
+    if _current_stress():
+        stopped = _stop_stress()
+        if stopped.get("error"):
+            return stopped
 
     cpus = sorted({int(c) for c in (spec.get("cpus") or []) if int(c) >= 0})
     if not cpus:
@@ -836,9 +845,10 @@ def _start_stress(spec: dict[str, Any]) -> dict[str, Any]:
     isol_cpus = [c for c in cpus if c in isolated]
 
     try:
+        _check_work_dir(create=True)
         LOG_FILE.write_text("", encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as exc:
+        return {"error": f"cannot keep the state of the test: {exc}"}
 
     # One mask for housekeeping and isolated cores lets isolcpus put everything on housekeeping.
     # Housekeeping: one stress-ng (those cores are schedulable). Isolated: 1 worker per CPU.
@@ -881,6 +891,7 @@ def _start_stress(spec: dict[str, Any]) -> dict[str, Any]:
             "cmds": launched,
         }
 
+    perf_pid: int | None = None
     if "cache" in workloads:
         perf = shutil.which("perf")
         if perf:
@@ -893,19 +904,18 @@ def _start_stress(spec: dict[str, Any]) -> dict[str, Any]:
                 "-e", "cache-misses,cache-references",
                 "-C", ",".join(str(c) for c in cpus),
                 "-o", str(PERF_FILE),
-                "--", "sleep", "8640000",
+                "--", "sleep", str(timeout_s + 5 if timeout_s else 8640000),
             ]
             try:
-                proc = _popen_detached(pcmd)
-                procs.append(proc)
-                launched.append(pcmd)
-                pids.append(proc.pid)
+                perf_pid = _popen_detached(pcmd).pid
             except OSError as exc:
                 errors.append(f"perf: {exc}")
 
     payload = {
         "pid": pids[0],
         "pids": pids,
+        "perf_pid": perf_pid,
+        "starts": {str(p): _process_start(p) for p in [*pids, *([perf_pid] if perf_pid else [])]},
         "cpus": cpus,
         "workloads": workloads,
         "cpu_load": cpu_load,
@@ -917,10 +927,11 @@ def _start_stress(spec: dict[str, Any]) -> dict[str, Any]:
         "isolated_cpus": isol_cpus,
     }
     try:
-        PID_FILE.write_text(str(pids[0]), encoding="utf-8")
         SPEC_FILE.write_text(json.dumps(payload), encoding="utf-8")
     except OSError as exc:
-        return {"error": f"stress-ng started (pid {pids[0]}) but its pidfile is unreadable: {exc}", **payload}
+        for pid in [*pids, *([perf_pid] if perf_pid else [])]:  # nothing could stop them later
+            _kill_pid(pid)
+        return {"error": f"cannot keep the state of the test: {exc}"}
     if errors:
         payload["warning"] = "; ".join(errors)
     return payload

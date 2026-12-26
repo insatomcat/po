@@ -7,23 +7,48 @@ from __future__ import annotations
 import json
 from http import HTTPStatus
 from typing import Any
+from urllib.parse import parse_qs
 
-from .stress_service import get_stress_manager
+from .stress_service import StressManager, get_stress_manager
 
 
-def handle_stress(path: str, method: str, body: bytes | None) -> tuple[int, Any]:
+def handle_stress(path: str, method: str, body: bytes | None, query: str = "") -> tuple[int, Any]:
     mgr = get_stress_manager()
     path = (path or "/").rstrip("/") or "/"
     data: dict[str, Any] = {}
     if body and method in ("POST", "PUT", "PATCH"):
         try:
-            raw = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
-            data = raw if isinstance(raw, dict) else {}
-        except json.JSONDecodeError:
+            data = json.loads(body)
+        except ValueError:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid JSON"}
+        if not isinstance(data, dict):
+            return HTTPStatus.BAD_REQUEST, {"error": "a JSON object is expected"}
+    try:
+        return _route(mgr, path, method, data, query)
+    except ValueError as exc:
+        return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
+
+def _whole(data: dict[str, Any], name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(data.get(name) or default)
+    except (TypeError, ValueError):
+        value = low - 1
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be between {low} and {high}")
+    return value
+
+
+def _names(data: dict[str, Any], name: str, default: list) -> list:
+    value = data.get(name) or default
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be a list")
+    return value
+
+
+def _route(mgr: StressManager, path: str, method: str, data: dict[str, Any], query: str) -> tuple[int, Any]:
     if path == "/status" and method == "GET":
-        key = str(data.get("key") or "").strip() or None
+        key = (parse_qs(query).get("key") or [""])[0].strip() or None
         return HTTPStatus.OK, mgr.status(key)
 
     if path == "/hosts" and method == "GET":
@@ -38,25 +63,23 @@ def handle_stress(path: str, method: str, body: bytes | None) -> tuple[int, Any]
     if path == "/connect" and method == "POST":
         result = mgr.connect(
             host=str(data.get("host") or "").strip(),
-            port=int(data.get("port") or 22),
+            port=data.get("port") or 22,
             user=str(data.get("user") or "root"),
             identity=str(data.get("identity") or ""),
             password=str(data.get("password") or ""),
             name=str(data.get("name") or ""),
             force_ssh=bool(data.get("force_ssh")),
         )
-        if result.get("error") and result.get("current") is None:
-            return HTTPStatus.BAD_GATEWAY, result
         if result.get("error"):
             return HTTPStatus.BAD_GATEWAY, result
         return HTTPStatus.OK, result
 
     if path == "/start" and method == "POST":
         spec = {
-            "cpus": data.get("cpus") or [],
-            "workloads": data.get("workloads") or ["cpu"],
-            "cpu_load": int(data.get("cpu_load") or 100),
-            "timeout_s": int(data.get("timeout_s") or 0),
+            "cpus": [_whole({"cpus": c}, "cpus", 0, 0, 65535) for c in _names(data, "cpus", [])],
+            "workloads": _names(data, "workloads", ["cpu"]),
+            "cpu_load": _whole(data, "cpu_load", 100, 1, 100),
+            "timeout_s": _whole(data, "timeout_s", 0, 0, 8640000),
         }
         key = str(data.get("key") or "").strip() or None
         result = mgr.start(spec, key=key)
@@ -85,4 +108,4 @@ def handle_stress(path: str, method: str, body: bytes | None) -> tuple[int, Any]
             return HTTPStatus.NOT_FOUND, result
         return HTTPStatus.OK, result
 
-    return HTTPStatus.NOT_FOUND, {"error": "Route inconnue"}
+    return HTTPStatus.NOT_FOUND, {"error": "unknown route"}
