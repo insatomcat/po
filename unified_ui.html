@@ -1464,6 +1464,11 @@ SPDX-License-Identifier: Apache-2.0
         "mms.debugOn": "Activer debug",
         "mms.debugOff": "Désactiver debug",
         "mms.lastError": "Dernière erreur",
+        "mms.connection": "Connexion",
+        "mms.connected": "connecté",
+        "mms.notConnected": "non connecté",
+        "common.lastError": "Dernière erreur",
+        "common.stopped": "arrêté",
         "mms.rcbFilter": "RCB",
         "mms.rcbBuiltin": "tous les RCB",
         "mms.allDomains": "tous",
@@ -1848,6 +1853,11 @@ SPDX-License-Identifier: Apache-2.0
         "mms.debugOn": "Enable debug",
         "mms.debugOff": "Disable debug",
         "mms.lastError": "Last error",
+        "mms.connection": "Connection",
+        "mms.connected": "connected",
+        "mms.notConnected": "not connected",
+        "common.lastError": "Last error",
+        "common.stopped": "stopped",
         "mms.rcbFilter": "RCB",
         "mms.rcbBuiltin": "every RCB",
         "mms.allDomains": "all",
@@ -2185,6 +2195,7 @@ SPDX-License-Identifier: Apache-2.0
     let glElapsedTickAt = 0;
     let glAnalysisRunning = false;
     let glPollSeq = 0;
+    let glPollShown = 0;
     let glTabActive = false;
     let glTargets = [];
     let glSvFlows = [];
@@ -2603,33 +2614,69 @@ SPDX-License-Identifier: Apache-2.0
     window.addEventListener('hashchange', () => activateTab(location.hash.slice(1)));
 
     function escapeHtml(s) {
-      if (s == null) return '';
-      const d = document.createElement('div');
-      d.textContent = s;
-      return d.innerHTML;
+      // Quotes too: the result also goes into attributes.
+      return String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+    }
+
+    // The reason a request was refused: the JSON error of the API, or the HTTP status.
+    async function apiErrorText(r) {
+      const text = await r.text().catch(() => '');
+      try {
+        const data = JSON.parse(text);
+        const detail = data.detail ?? data.error;
+        if (detail) return typeof detail === 'string' ? detail : JSON.stringify(detail);
+      } catch (_) { /* no JSON */ }
+      return r.status + ' ' + (text.slice(0, 300) || r.statusText);
+    }
+
+    async function apiCall(url, method, body) {
+      const opts = { method: method || 'GET' };
+      if (body !== undefined) {
+        opts.headers = { 'Content-Type': 'application/json' };
+        opts.body = JSON.stringify(body);
+      }
+      const r = await fetch(url, opts);
+      if (!r.ok) throw new Error(await apiErrorText(r));
+      return r;
+    }
+
+    // A line under a title: what is going on, or what failed.
+    function setNote(id, text, isError) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = text;
+      el.style.color = isError ? 'var(--danger)' : '';
+    }
+
+    // For a timer: a server slower than the period must not pile up requests.
+    function noOverlap(fn) {
+      let busy = false;
+      return async () => {
+        if (busy) return;
+        busy = true;
+        try { await fn(); } finally { busy = false; }
+      };
     }
 
     // --- MMS ---
     async function mmsSubs() {
-      const r = await fetch(API.mms + '/subscriptions');
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
-      return r.json();
+      return (await apiCall(API.mms + '/subscriptions')).json();
     }
     async function mmsRecents() {
-      const r = await fetch(API.mms + '/recents');
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
-      return r.json();
+      return (await apiCall(API.mms + '/recents')).json();
     }
     function mmsDetailsHtml(s, editable) {
       const items = s.rcb_items || [];
       const rcbList = items.length ? '<ul style="margin:0;padding-left:1.2rem;max-height:12rem;overflow-y:auto">' + items.map(r => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>' : '<span style="color:var(--muted)">' + t('mms.loadingParen') + '</span>';
       const errBlock = s.last_error ? `<dt>${t('mms.lastError')}</dt><dd class="error-msg">${escapeHtml(s.last_error)}</dd>` : '';
+      const connection = s.connected == null ? '' : `<dt>${t('mms.connection')}</dt><dd>${s.connected ? t('mms.connected') : t('mms.notConnected')}</dd>`;
       return `<dl class="details-grid">
+        ${connection}
         <dt>IED</dt><dd>${escapeHtml(s.ied_host)}:${s.ied_port}</dd>
         <dt>${t('mms.col.domain')}</dt><dd>${escapeHtml(s.domain) || t('mms.allDomains')}</dd>
         <dt>SCL</dt><dd>${escapeHtml(s.scl) || '-'}</dd>
         <dt>${t('mms.rcbFilter')}</dt><dd>${escapeHtml(s.rcb_filter) || (s.rcb_list ? escapeHtml(s.rcb_list) : t('mms.rcbBuiltin'))}</dd>
-        <dt>${t('mms.triggers')}</dt><dd>${escapeHtml(s.triggers || 'integrity,gi')} · ${t('mms.integrity', { ms: s.integrity_ms || 2000 })}</dd>
+        <dt>${t('mms.triggers')}</dt><dd>${escapeHtml(s.triggers || 'integrity,gi')} · ${t('mms.integrity', { ms: s.integrity_ms ?? 2000 })}</dd>
         <dt>${t('mms.firstInstance')}</dt><dd>${editable
           ? `<input type="number" min="1" max="99" value="${s.first_instance || 1}" data-first-instance="${escapeHtml(s.id)}" style="width:4.5rem;padding:0.2rem;background:var(--bg);border:1px solid var(--muted);border-radius:4px;color:var(--text);font-family:inherit" /> <button type="button" class="btn btn--small" data-action="first-instance" data-id="${escapeHtml(s.id)}">${t('common.apply')}</button>`
           : String(s.first_instance || 1).padStart(2, '0')}</dd>
@@ -2646,7 +2693,7 @@ SPDX-License-Identifier: Apache-2.0
       tbody.innerHTML = rows.map((s, idx) => {
         const rowId = 'mms-row-' + idx;
         const isExp = expanded.has(s.id);
-        return `<tr data-id="${escapeHtml(s.id)}"><td><button type="button" class="btn btn--small expand-btn" data-action="expand" data-rowid="${rowId}">${isExp ? '▼' : '▶'}</button></td><td><strong>${escapeHtml(s.id)}</strong></td><td>${escapeHtml(s.domain) || t('mms.allDomains')}</td><td>${escapeHtml(s.ied_host)}:${s.ied_port}</td><td>${s.debug ? t('common.yes') : t('common.no')}</td><td><button type="button" class="btn btn--small" data-action="debug" data-id="${escapeHtml(s.id)}" data-debug="${!s.debug}">${s.debug ? t('mms.debugOff') : t('mms.debugOn')}</button><button type="button" class="btn btn--small btn--danger" data-action="delete" data-id="${escapeHtml(s.id)}">${t('common.delete')}</button></td></tr>
+        return `<tr data-id="${escapeHtml(s.id)}"><td><button type="button" class="btn btn--small expand-btn" data-action="expand" data-rowid="${rowId}">${isExp ? '▼' : '▶'}</button></td><td><strong>${escapeHtml(s.id)}</strong>${s.connected && !s.last_error ? '' : ` <span class="error-msg" title="${escapeHtml(s.last_error)}">${s.connected ? '!' : '(' + t('mms.notConnected') + ')'}</span>`}</td><td>${escapeHtml(s.domain) || t('mms.allDomains')}</td><td>${escapeHtml(s.ied_host)}:${s.ied_port}</td><td>${s.debug ? t('common.yes') : t('common.no')}</td><td><button type="button" class="btn btn--small" data-action="debug" data-id="${escapeHtml(s.id)}" data-debug="${!s.debug}">${s.debug ? t('mms.debugOff') : t('mms.debugOn')}</button><button type="button" class="btn btn--small btn--danger" data-action="delete" data-id="${escapeHtml(s.id)}">${t('common.delete')}</button></td></tr>
         <tr class="details-row" id="${rowId}" data-id="${escapeHtml(s.id)}" style="display:${isExp ? 'table-row' : 'none'}"><td colspan="6">${mmsDetailsHtml(s, true)}</td></tr>`;
       }).join('');
       tbody.querySelectorAll('[data-action="expand"]').forEach(btn => {
@@ -2659,9 +2706,9 @@ SPDX-License-Identifier: Apache-2.0
       tbody.querySelectorAll('[data-action="debug"]').forEach(btn => {
         btn.addEventListener('click', async () => {
           try {
-            await fetch(API.mms + '/subscriptions/' + encodeURIComponent(btn.dataset.id), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ debug: btn.dataset.debug === 'true' }) });
+            await apiCall(API.mms + '/subscriptions/' + encodeURIComponent(btn.dataset.id), 'PUT', { debug: btn.dataset.debug === 'true' });
             mmsLoad();
-          } catch (e) { document.getElementById('mms-loading').textContent = e.message; }
+          } catch (e) { setNote('mms-loading', t('common.error', { msg: e.message }), true); }
         });
       });
       tbody.querySelectorAll('[data-action="first-instance"]').forEach(btn => {
@@ -2670,18 +2717,18 @@ SPDX-License-Identifier: Apache-2.0
           const n = parseInt(input.value, 10);
           if (!(n >= 1 && n <= 99)) { input.focus(); return; }
           try {
-            await fetch(API.mms + '/subscriptions/' + encodeURIComponent(btn.dataset.id), { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ first_instance: n }) });
+            await apiCall(API.mms + '/subscriptions/' + encodeURIComponent(btn.dataset.id), 'PUT', { first_instance: n });
             mmsLoad();
-          } catch (e) { document.getElementById('mms-loading').textContent = e.message; }
+          } catch (e) { setNote('mms-loading', t('common.error', { msg: e.message }), true); }
         });
       });
       tbody.querySelectorAll('[data-action="delete"]').forEach(btn => {
         btn.addEventListener('click', async () => {
           if (!confirm(t('common.confirmDelete'))) return;
           try {
-            await fetch(API.mms + '/subscriptions/' + encodeURIComponent(btn.dataset.id), { method: 'DELETE' });
+            await apiCall(API.mms + '/subscriptions/' + encodeURIComponent(btn.dataset.id), 'DELETE');
             mmsLoad();
-          } catch (e) { document.getElementById('mms-loading').textContent = e.message; }
+          } catch (e) { setNote('mms-loading', t('common.error', { msg: e.message }), true); }
         });
       });
     }
@@ -2712,33 +2759,32 @@ SPDX-License-Identifier: Apache-2.0
           const r = mmsRecentsCache[parseInt(btn.dataset.idx, 10)];
           if (!r) return;
           try {
-            await fetch(API.mms + '/subscriptions', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id: r.id, ied_host: r.ied_host, ied_port: r.ied_port, domain: r.domain, scl: r.scl, rcb_list: r.rcb_list, rcb_filter: r.rcb_filter, debug: r.debug, triggers: r.triggers, integrity_ms: r.integrity_ms, first_instance: r.first_instance }) });
+            await apiCall(API.mms + '/subscriptions', 'POST', { id: r.id, ied_host: r.ied_host, ied_port: r.ied_port, domain: r.domain, scl: r.scl, rcb_list: r.rcb_list, rcb_filter: r.rcb_filter, debug: r.debug, triggers: r.triggers, integrity_ms: r.integrity_ms, first_instance: r.first_instance });
             mmsLoad();
-          } catch (e) { document.getElementById('mms-loading').textContent = e.message; }
+          } catch (e) { setNote('mms-loading', t('common.error', { msg: e.message }), true); }
         });
       });
     }
     async function mmsLoad() {
-      document.getElementById('mms-loading').textContent = t('common.loading');
+      setNote('mms-loading', t('common.loading'));
       try {
         const [subs, rec, cmds] = await Promise.all([mmsSubs(), mmsRecents(), mmsCommands()]);
         mmsRender(subs);
         const runningIds = new Set(subs.map(s => s.id));
         mmsRenderRecents(rec, runningIds, subs);
         mmsCommandsRender(cmds);
-        document.getElementById('mms-loading').textContent = '';
+        setNote('mms-loading', '');
       } catch (e) {
-        document.getElementById('mms-loading').textContent = t('common.error', { msg: e.message });
-        document.getElementById('mms-loading').style.color = 'var(--danger)';
+        setNote('mms-loading', t('common.error', { msg: e.message }), true);
       }
     }
     document.getElementById('mms-refresh').addEventListener('click', mmsLoad);
     document.getElementById('mms-purge').addEventListener('click', async () => {
       if (!confirm(t('common.confirmDeleteAll'))) return;
       try {
-        await fetch(API.mms + '/subscriptions', { method: 'DELETE' });
+        await apiCall(API.mms + '/subscriptions', 'DELETE');
         mmsLoad();
-      } catch (e) { document.getElementById('mms-loading').textContent = e.message; }
+      } catch (e) { setNote('mms-loading', t('common.error', { msg: e.message }), true); }
     });
 
     function mmsToggleSection(sectionEl, btnEl) {
@@ -2757,7 +2803,7 @@ SPDX-License-Identifier: Apache-2.0
       });
     }
 
-    // Nouvelle commandes MMS
+    // New MMS command
     const mmsNewCmdsBody = document.getElementById('mms-new-cmds-body');
     const mmsNewCmdsToggleBtn = document.getElementById('mms-toggle-new-cmds');
     if (mmsNewCmdsBody && mmsNewCmdsToggleBtn) {
@@ -2787,14 +2833,11 @@ SPDX-License-Identifier: Apache-2.0
 
     // --- MMS Commands ---
     async function mmsCommands() {
-      const r = await fetch(API.mms + '/commands');
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
-      return r.json();
+      return (await apiCall(API.mms + '/commands')).json();
     }
 
     function mmsCommandsRender(cmds) {
       const tbody = document.getElementById('mms-cmd-list');
-      const lastResp = document.getElementById('mms-cmd-last-response');
       if (!tbody) return;
       const list = cmds || [];
 
@@ -2847,15 +2890,12 @@ SPDX-License-Identifier: Apache-2.0
         btn.addEventListener('click', async () => {
           const cmdId = btn.dataset.id;
           if (!cmdId) return;
-          lastResp.textContent = t('mms.sending');
+          setNote('mms-cmd-last-response', t('mms.sending'));
           try {
-            const r = await fetch(API.mms + '/commands/' + encodeURIComponent(cmdId) + '/send', { method: 'POST' });
-            const data = await r.json().catch(() => ({}));
-            if (!r.ok) throw new Error((data && data.error) ? data.error : (r.status + ' ' + r.statusText));
-            lastResp.textContent = JSON.stringify(data, null, 2);
+            const r = await apiCall(API.mms + '/commands/' + encodeURIComponent(cmdId) + '/send', 'POST');
+            setNote('mms-cmd-last-response', JSON.stringify(await r.json(), null, 2));
           } catch (e) {
-            lastResp.textContent = t('common.error', { msg: e.message });
-            lastResp.style.color = 'var(--danger)';
+            setNote('mms-cmd-last-response', t('common.error', { msg: e.message }), true);
           }
         });
       });
@@ -2866,12 +2906,10 @@ SPDX-License-Identifier: Apache-2.0
           if (!cmdId) return;
           if (!confirm(t('mms.confirmDeleteCmd'))) return;
           try {
-            await fetch(API.mms + '/commands/' + encodeURIComponent(cmdId), { method: 'DELETE' });
-            const cmds2 = await mmsCommands();
-            mmsCommandsRender(cmds2);
+            await apiCall(API.mms + '/commands/' + encodeURIComponent(cmdId), 'DELETE');
+            mmsCommandsRender(await mmsCommands());
           } catch (e) {
-            const loadingEl = document.getElementById('mms-cmd-loading');
-            if (loadingEl) loadingEl.textContent = e.message;
+            setNote('mms-cmd-loading', t('common.error', { msg: e.message }), true);
           }
         });
       });
@@ -2879,7 +2917,6 @@ SPDX-License-Identifier: Apache-2.0
 
     document.getElementById('mms-cmd-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const loadingEl = document.getElementById('mms-cmd-loading');
       const get = (id) => (document.getElementById(id)?.value || '').trim();
 
       const payload = {
@@ -2894,40 +2931,28 @@ SPDX-License-Identifier: Apache-2.0
       const required = ['ied_host', 'domain', 'item'];
       for (const k of required) {
         if (!payload[k]) {
-          if (loadingEl) loadingEl.textContent = t('mms.missingField', { field: k });
+          setNote('mms-cmd-loading', t('mms.missingField', { field: k }), true);
           return;
         }
       }
 
       try {
-        if (loadingEl) loadingEl.textContent = t('mms.saving');
-        const r = await fetch(API.mms + '/commands', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const data = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error((data && data.error) ? data.error : (r.status + ' ' + r.statusText));
-        if (loadingEl) loadingEl.textContent = '';
-        const cmds = await mmsCommands();
-        mmsCommandsRender(cmds);
+        setNote('mms-cmd-loading', t('mms.saving'));
+        await apiCall(API.mms + '/commands', 'POST', payload);
+        setNote('mms-cmd-loading', '');
+        mmsCommandsRender(await mmsCommands());
       } catch (e) {
-        if (loadingEl) {
-          loadingEl.textContent = t('common.error', { msg: e.message });
-          loadingEl.style.color = 'var(--danger)';
-        }
+        setNote('mms-cmd-loading', t('common.error', { msg: e.message }), true);
       }
     });
 
     document.getElementById('mms-cmd-purge').addEventListener('click', async () => {
       if (!confirm(t('mms.confirmPurgeCmds'))) return;
       try {
-        await fetch(API.mms + '/commands', { method: 'DELETE' });
-        const cmds = await mmsCommands();
-        mmsCommandsRender(cmds);
+        await apiCall(API.mms + '/commands', 'DELETE');
+        mmsCommandsRender(await mmsCommands());
       } catch (e) {
-        const loadingEl = document.getElementById('mms-cmd-loading');
-        if (loadingEl) loadingEl.textContent = e.message;
+        setNote('mms-cmd-loading', t('common.error', { msg: e.message }), true);
       }
     });
 
@@ -2956,11 +2981,11 @@ SPDX-License-Identifier: Apache-2.0
         resetTimer = setTimeout(() => { pos = 0; }, 2000);
       }
 
-      // Clavier
+      // Keyboard
       const KEY_MAP = { ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right', b:'tap', a:'tap' };
       document.addEventListener('keydown', (e) => { const g = KEY_MAP[e.key]; if (g) advance(g); });
 
-      // Tactile
+      // Touch screen
       const SWIPE_MIN = 30;
       let tx0 = null, ty0 = null;
       document.addEventListener('touchstart', (e) => {
@@ -3009,39 +3034,41 @@ SPDX-License-Identifier: Apache-2.0
     const mmsLogsPauseBtn = document.getElementById('mms-logs-pause');
     let mmsLogsPaused = false;
     const mmsLogLines = [];
-    // One SSE stream, like journalctl -f: the server sends its buffer (500 lines) first, then new lines
+    let mmsLogsPainting = false;
+    function mmsLogsPaint() {
+      mmsLogsPainting = false;
+      if (mmsLogsPaused || !mmsLogsEl) return;
+      mmsLogsEl.textContent = mmsLogLines.join('\n');
+      mmsLogsEl.scrollTop = mmsLogsEl.scrollHeight;
+    }
+    // One SSE stream, like journalctl -f: the server sends its buffer (500 lines) first, then new lines.
+    // After a cut, the browser gives the id of the last line it has and receives what follows.
     const mmsLogsEs = new EventSource(API.mms + '/logs');
     mmsLogsEs.onmessage = e => {
       mmsLogLines.push(e.data);
       if (mmsLogLines.length > 500) mmsLogLines.shift();
-      if (!mmsLogsPaused && mmsLogsEl) {
-        mmsLogsEl.textContent = mmsLogLines.join('\n');
-        mmsLogsEl.scrollTop = mmsLogsEl.scrollHeight;
+      if (!mmsLogsPainting) {
+        mmsLogsPainting = true;
+        requestAnimationFrame(mmsLogsPaint);
       }
     };
     mmsLogsPauseBtn.addEventListener('click', () => {
       mmsLogsPaused = !mmsLogsPaused;
       mmsLogsPauseBtn.textContent = mmsLogsPaused ? t('common.resume') : t('common.pause');
-      if (!mmsLogsPaused) {
-        mmsLogsEl.textContent = mmsLogLines.join('\n');
-        mmsLogsEl.scrollTop = mmsLogsEl.scrollHeight;
-      }
+      mmsLogsPaint();
     });
 
     // --- GOOSE ---
     async function gooseStreams() {
-      const r = await fetch(API.goose + '/streams');
-      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
-      return (await r.json()).streams || [];
+      return (await (await apiCall(API.goose + '/streams')).json()).streams || [];
     }
     async function gooseRecent() {
-      const r = await fetch(API.goose + '/recent');
-      if (!r.ok) return [];
-      return (await r.json()).recent || [];
+      return (await (await apiCall(API.goose + '/recent')).json()).recent || [];
     }
     function gooseDetailsHtml(s) {
       const allData = s.all_data ? JSON.stringify(s.all_data).slice(0, 500) + (JSON.stringify(s.all_data).length > 500 ? '…' : '') : '-';
       return `<dl class="details-grid">
+        ${s.last_error ? `<dt>${t('common.lastError')}</dt><dd class="error-msg">${escapeHtml(s.last_error)}</dd>` : ''}
         <dt>Interface</dt><dd>${escapeHtml(s.iface)}</dd>
         <dt>src_mac</dt><dd>${escapeHtml(s.src_mac)}</dd>
         <dt>dst_mac</dt><dd>${escapeHtml(s.dst_mac)}</dd>
@@ -3059,7 +3086,7 @@ SPDX-License-Identifier: Apache-2.0
       </dl>`;
     }
     function gooseLoad() {
-      document.getElementById('goose-loading').textContent = t('common.loading');
+      setNote('goose-loading', t('common.loading'));
       Promise.all([gooseStreams(), gooseRecent()]).then(([streams, recent]) => {
         const activeGrefs = new Set(streams.map(s => s.gocb_ref));
         const tbody = document.getElementById('goose-list');
@@ -3069,7 +3096,7 @@ SPDX-License-Identifier: Apache-2.0
           ? streams.map((s, idx) => {
               const rowId = 'goose-row-' + idx;
               const isExp = expanded.has(s.id);
-              return `<tr data-id="${escapeHtml(s.id)}"><td><button type="button" class="btn btn--small expand-btn" data-action="goose-expand" data-rowid="${rowId}">${isExp ? '▼' : '▶'}</button></td><td>${escapeHtml(s.id)}</td><td>${escapeHtml(s.gocb_ref)}</td><td>${escapeHtml(s.go_id)}</td><td>${escapeHtml(s.src_mac)}</td><td>${escapeHtml(s.dst_mac)}</td><td><button type="button" class="btn btn--small btn--accent goose-edit" data-id="${escapeHtml(s.id)}">${t('common.edit')}</button> <button type="button" class="btn btn--small btn--danger goose-delete" data-id="${escapeHtml(s.id)}">${t('common.delete')}</button></td></tr>
+              return `<tr data-id="${escapeHtml(s.id)}"><td><button type="button" class="btn btn--small expand-btn" data-action="goose-expand" data-rowid="${rowId}">${isExp ? '▼' : '▶'}</button></td><td>${escapeHtml(s.id)}${s.last_error ? ` <span class="error-msg" title="${escapeHtml(s.last_error)}">!</span>` : ''}</td><td>${escapeHtml(s.gocb_ref)}</td><td>${escapeHtml(s.go_id)}</td><td>${escapeHtml(s.src_mac)}</td><td>${escapeHtml(s.dst_mac)}</td><td><button type="button" class="btn btn--small btn--accent goose-edit" data-id="${escapeHtml(s.id)}">${t('common.edit')}</button> <button type="button" class="btn btn--small btn--danger goose-delete" data-id="${escapeHtml(s.id)}">${t('common.delete')}</button></td></tr>
               <tr class="details-row" id="${rowId}" data-id="${escapeHtml(s.id)}" style="display:${isExp ? 'table-row' : 'none'}"><td colspan="7">${gooseDetailsHtml(s)}</td></tr>`;
             }).join('')
           : '<tr><td colspan="7" class="empty">' + t('common.noStreams') + '</td></tr>';
@@ -3086,8 +3113,10 @@ SPDX-License-Identifier: Apache-2.0
         document.getElementById('goose-list').querySelectorAll('.goose-delete').forEach(btn => {
           btn.addEventListener('click', async () => {
             if (!confirm(t('goose.confirmDelete'))) return;
-            await fetch(API.goose + '/streams/' + encodeURIComponent(btn.dataset.id), { method: 'DELETE' });
-            gooseLoad();
+            try {
+              await apiCall(API.goose + '/streams/' + encodeURIComponent(btn.dataset.id), 'DELETE');
+              gooseLoad();
+            } catch (e) { setNote('goose-loading', t('common.error', { msg: e.message }), true); }
           });
         });
         const gooseRecentsExpanded = new Set();
@@ -3128,14 +3157,16 @@ SPDX-License-Identifier: Apache-2.0
         });
         document.getElementById('goose-recents').querySelectorAll('.goose-restart').forEach(btn => {
           btn.addEventListener('click', async () => {
-            await fetch(API.goose + '/recent/' + encodeURIComponent(btn.dataset.id) + '/restart', { method: 'POST' });
-            gooseLoad();
+            try {
+              await apiCall(API.goose + '/recent/' + encodeURIComponent(btn.dataset.id) + '/restart', 'POST');
+              gooseLoad();
+            } catch (e) { setNote('goose-loading', t('common.error', { msg: e.message }), true); }
           });
         });
         const note = gooseStatusNote;
         gooseStatusNote = '';
-        document.getElementById('goose-loading').textContent = note;
-      }).catch(e => { document.getElementById('goose-loading').textContent = t('common.error', { msg: e.message }); });
+        setNote('goose-loading', note);
+      }).catch(e => setNote('goose-loading', t('common.error', { msg: e.message }), true));
     }
     let gooseStatusNote = '';
     document.getElementById('goose-refresh').addEventListener('click', () => {
@@ -3167,16 +3198,14 @@ SPDX-License-Identifier: Apache-2.0
       const details = document.getElementById('goose-edit-details');
       const form = document.getElementById('goose-edit-form');
       try {
-        const r = await fetch(API.goose + '/streams/' + encodeURIComponent(streamId));
-        if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
-        const s = await r.json();
+        const s = await (await apiCall(API.goose + '/streams/' + encodeURIComponent(streamId))).json();
         document.getElementById('goose-edit-id').value = s.id;
         document.getElementById('goose-edit-ttl').value = s.ttl;
         document.getElementById('goose-edit-alldata').value = JSON.stringify(s.all_data || [], null, 2);
         details.innerHTML = `<p><strong>ID:</strong> ${escapeHtml(s.id)} &nbsp; <strong>gocbRef:</strong> ${escapeHtml(s.gocb_ref)}</p><p><strong>${t('common.interface')}:</strong> ${escapeHtml(s.iface)} &nbsp; <strong>src_mac:</strong> ${escapeHtml(s.src_mac)} &nbsp; <strong>dst_mac:</strong> ${escapeHtml(s.dst_mac)}</p>`;
         modal.style.display = 'flex';
       } catch (e) {
-        document.getElementById('goose-loading').textContent = t('common.error', { msg: e.message });
+        setNote('goose-loading', t('common.error', { msg: e.message }), true);
       }
     }
     document.getElementById('goose-edit-form').addEventListener('submit', async (e) => {
@@ -3191,12 +3220,7 @@ SPDX-License-Identifier: Apache-2.0
         return;
       }
       try {
-        const r = await fetch(API.goose + '/streams/' + encodeURIComponent(id), {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ttl, all_data })
-        });
-        if (!r.ok) throw new Error(await r.text());
+        await apiCall(API.goose + '/streams/' + encodeURIComponent(id), 'PATCH', { ttl, all_data });
         document.getElementById('goose-edit-modal').style.display = 'none';
         gooseLoad();
       } catch (e) {
@@ -3277,20 +3301,7 @@ SPDX-License-Identifier: Apache-2.0
       if (!cfg.iface || !cfg.src_mac || !cfg.dst_mac || !cfg.gocb_ref || !cfg.dat_set || !cfg.go_id) return;
       if (saveBtn) saveBtn.disabled = true;
       try {
-        const r = await fetch(API.goose + '/streams', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(cfg),
-        });
-        if (!r.ok) {
-          const text = await r.text();
-          let detail = text;
-          try {
-            const parsed = JSON.parse(text);
-            detail = parsed.detail || parsed.error || text;
-          } catch (_) { /* raw */ }
-          throw new Error(detail);
-        }
+        await apiCall(API.goose + '/streams', 'POST', cfg);
         gooseCloseCreate();
         gooseStatusNote = t('goose.created');
         gooseLoad();
@@ -3314,6 +3325,7 @@ SPDX-License-Identifier: Apache-2.0
         <dt>fault_smpcnt</dt><dd>${f.fault_smpcnt ?? 0}</dd>
         <dt>fault_offset_s</dt><dd>${f.fault_offset_s ?? 0} s</dd>` : '';
       return `<dl class="details-grid">
+        ${f.last_error ? `<dt>${t('common.lastError')}</dt><dd class="error-msg">${escapeHtml(f.last_error)}</dd>` : ''}
         <dt>${t('common.name')}</dt><dd>${escapeHtml(f.name)}</dd>
         <dt>${t('common.interface')}</dt><dd>${escapeHtml(f.interface)}</dd>
         <dt>src_mac</dt><dd>${escapeHtml(f.src_mac)}</dd>
@@ -3333,8 +3345,8 @@ SPDX-License-Identifier: Apache-2.0
     }
     async function svLoad() {
       try {
-        const flows = await (await fetch(API.sv + '/flows')).json();
-        const recents = await (await fetch(API.sv + '/flows/recents')).json();
+        const flows = await (await apiCall(API.sv + '/flows')).json();
+        const recents = await (await apiCall(API.sv + '/flows/recents')).json();
         svLastFlows = flows;
         svLastRecents = recents;
         const runningNames = new Set(flows.filter(f => f.running).map(f => f.name));
@@ -3345,7 +3357,7 @@ SPDX-License-Identifier: Apache-2.0
           ? flows.map((f, idx) => {
               const rowId = 'sv-row-' + idx;
               const isExp = svExpanded.has(f.name);
-              return `<tr data-name="${escapeHtml(f.name)}"><td><button type="button" class="btn btn--small expand-btn" data-action="sv-expand" data-rowid="${rowId}">${isExp ? '▼' : '▶'}</button></td><td>${escapeHtml(f.name)}</td><td>${escapeHtml(f.interface)}</td><td>${escapeHtml(f.src_mac)} → ${escapeHtml(f.dst_mac)}</td><td>${escapeHtml(f.svid)}</td><td><button type="button" class="btn btn--small btn--accent sv-edit" data-name="${escapeHtml(f.name)}">${t('common.edit')}</button> <button type="button" class="btn btn--small btn--danger sv-delete" data-name="${escapeHtml(f.name)}">${t('common.delete')}</button></td></tr>
+              return `<tr data-name="${escapeHtml(f.name)}"><td><button type="button" class="btn btn--small expand-btn" data-action="sv-expand" data-rowid="${rowId}">${isExp ? '▼' : '▶'}</button></td><td>${escapeHtml(f.name)}${f.running ? '' : ` <span class="error-msg" title="${escapeHtml(f.last_error)}">(${t('common.stopped')})</span>`}</td><td>${escapeHtml(f.interface)}</td><td>${escapeHtml(f.src_mac)} → ${escapeHtml(f.dst_mac)}</td><td>${escapeHtml(f.svid)}</td><td><button type="button" class="btn btn--small btn--accent sv-edit" data-name="${escapeHtml(f.name)}">${t('common.edit')}</button> <button type="button" class="btn btn--small btn--danger sv-delete" data-name="${escapeHtml(f.name)}">${t('common.delete')}</button></td></tr>
               <tr class="details-row" id="${rowId}" data-name="${escapeHtml(f.name)}" style="display:${isExp ? 'table-row' : 'none'}"><td colspan="6">${svDetailsHtml(f)}</td></tr>`;
             }).join('')
           : '<tr><td colspan="6" class="empty">' + t('common.noStreams') + '</td></tr>';
@@ -3386,27 +3398,33 @@ SPDX-License-Identifier: Apache-2.0
         document.getElementById('sv-recents').querySelectorAll('[data-idx]').forEach(btn => {
           btn.addEventListener('click', () => svRestart(svLastRecents[parseInt(btn.dataset.idx, 10)]));
         });
-        document.getElementById('sv-msg').textContent = '';
-        document.getElementById('sv-msg').className = '';
+        svMessage('', '');
       } catch (e) {
-        document.getElementById('sv-msg').textContent = t('common.error', { msg: e.message });
-        document.getElementById('sv-msg').className = 'err';
+        svMessage(t('common.error', { msg: e.message }), 'err');
+      }
+    }
+    function svMessage(text, cls) {
+      const el = document.getElementById('sv-msg');
+      el.textContent = text;
+      el.className = cls;
+    }
+    // Send a request, show the flows again, then what was done or why it was not.
+    async function svAct(path, method, body, done) {
+      try {
+        await apiCall(API.sv + path, method, body);
+        await svLoad();
+        svMessage(t(done), 'ok');
+      } catch (e) {
+        await svLoad();
+        svMessage(t('common.error', { msg: e.message }), 'err');
       }
     }
     async function svDelete(name) {
       if (!confirm(t('sv.confirmDeleteNamed', { name }))) return;
-      const r = await fetch(API.sv + '/flows/' + encodeURIComponent(name), { method: 'DELETE' });
-      if (!r.ok) throw new Error(await r.text());
-      document.getElementById('sv-msg').textContent = t('sv.deleted');
-      document.getElementById('sv-msg').className = 'ok';
-      svLoad();
+      await svAct('/flows/' + encodeURIComponent(name), 'DELETE', undefined, 'sv.deleted');
     }
     async function svRestart(cfg) {
-      const r = await fetch(API.sv + '/flows', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
-      if (!r.ok) throw new Error(await r.text());
-      document.getElementById('sv-msg').textContent = t('sv.restarted');
-      document.getElementById('sv-msg').className = 'ok';
-      svLoad();
+      await svAct('/flows', 'POST', cfg, 'sv.restarted');
     }
 
     function svOptNumber(id, integer) {
@@ -3577,20 +3595,7 @@ SPDX-License-Identifier: Apache-2.0
       if (saveBtn) saveBtn.disabled = true;
       const created = svCreating;
       try {
-        const r = await fetch(created ? (API.sv + '/flows') : (API.sv + '/flows/' + encodeURIComponent(cfg.name)), {
-          method: created ? 'POST' : 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(cfg),
-        });
-        if (!r.ok) {
-          const text = await r.text();
-          let detail = text;
-          try {
-            const parsed = JSON.parse(text);
-            detail = parsed.detail || parsed.error || text;
-          } catch (_) { /* raw */ }
-          throw new Error(detail);
-        }
+        await apiCall(API.sv + (created ? '/flows' : '/flows/' + encodeURIComponent(cfg.name)), created ? 'POST' : 'PUT', cfg);
         svCloseEdit();
         await svLoad();
         const msg = document.getElementById('sv-msg');
@@ -3612,10 +3617,7 @@ SPDX-License-Identifier: Apache-2.0
     document.getElementById('sv-refresh').addEventListener('click', () => { document.getElementById('sv-msg').textContent = ''; svLoad(); });
     document.getElementById('sv-purge').addEventListener('click', async () => {
       if (!confirm(t('common.confirmDeleteAll'))) return;
-      await fetch(API.sv + '/flows', { method: 'DELETE' });
-      document.getElementById('sv-msg').textContent = t('sv.allDeleted');
-      document.getElementById('sv-msg').className = 'ok';
-      svLoad();
+      await svAct('/flows', 'DELETE', undefined, 'sv.allDeleted');
     });
     const svStreamsBody = document.getElementById('sv-streams-body');
     const svStreamsToggleBtn = document.getElementById('sv-toggle-streams');
@@ -3642,8 +3644,18 @@ SPDX-License-Identifier: Apache-2.0
     async function svviewFetchJson(path) {
       const r = await fetch(SVVIEW_API + path);
       if (r.status === 503) throw new Error('unconfigured');
-      if (!r.ok) throw new Error(r.statusText);
+      if (!r.ok) throw new Error(await apiErrorText(r));
       return r.json();
+    }
+
+    async function svviewPost(path, body) {
+      try {
+        await apiCall(SVVIEW_API + path, 'POST', body);
+        return true;
+      } catch (e) {
+        alert(t('common.error', { msg: e.message }));
+        return false;
+      }
     }
 
     function svviewDrawPhasorCircle(svgId, phasors, label, color) {
@@ -3797,7 +3809,7 @@ SPDX-License-Identifier: Apache-2.0
           li.style.cursor = 'pointer';
           li.addEventListener('click', async () => {
             const svid = li.getAttribute('data-svid');
-            await fetch(SVVIEW_API + '/svid', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ svid }) });
+            if (!await svviewPost('/svid', { svid })) return;
             svviewPoll();
           });
         });
@@ -3899,21 +3911,21 @@ SPDX-License-Identifier: Apache-2.0
         e.preventDefault();
         const fd = new FormData(e.target);
         const cfg = { interval: parseFloat(fd.get('interval')) || 1, window: parseFloat(fd.get('window')) || 10 };
-        await fetch(SVVIEW_API + '/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
+        if (!await svviewPost('/config', cfg)) return;
         svviewConfigCache = cfg;
         if (svviewRefreshTimer) clearInterval(svviewRefreshTimer);
-        svviewRefreshTimer = setInterval(svviewPoll, cfg.interval * 1000);
+        svviewRefreshTimer = setInterval(svviewTick, cfg.interval * 1000);
       });
       document.getElementById('svview-svid-badge')?.addEventListener('click', svviewOpenModal);
       document.getElementById('svview-btn-stop')?.addEventListener('click', async () => {
-        await fetch(SVVIEW_API + '/svid', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ svid: null }) });
+        if (!await svviewPost('/svid', { svid: null })) return;
         document.getElementById('svview-data-container')?.remove();
         svviewPoll();
       });
     }
 
     function svviewOpenModal() {
-      fetch(SVVIEW_API + '/data').then(r => r.json()).then(data => {
+      svviewFetchJson('/data').then(data => {
         const svids = data.svids || [];
         const modal = document.getElementById('svview-modal');
         const list = document.getElementById('svview-modal-svids');
@@ -3924,7 +3936,7 @@ SPDX-License-Identifier: Apache-2.0
         list.querySelectorAll('li[data-svid]').forEach(li => {
           li.addEventListener('click', async () => {
             const svid = li.getAttribute('data-svid');
-            await fetch(SVVIEW_API + '/svid', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ svid }) });
+            if (!await svviewPost('/svid', { svid })) return;
             modal.style.display = 'none';
             document.getElementById('svview-data-container')?.remove();
             svviewPoll();
@@ -3932,7 +3944,7 @@ SPDX-License-Identifier: Apache-2.0
         });
         document.getElementById('svview-modal-close').onclick = () => { modal.style.display = 'none'; };
         modal.style.display = 'flex';
-      });
+      }).catch(e => alert(t('common.error', { msg: e.message })));
     }
     document.getElementById('svview-modal').addEventListener('click', (e) => {
       if (e.target.id === 'svview-modal') e.target.style.display = 'none';
@@ -3982,11 +3994,16 @@ SPDX-License-Identifier: Apache-2.0
       }
     }
 
+    const svviewTick = noOverlap(svviewPoll);
+
     async function svviewLoad() {
       if (svviewRefreshTimer) clearInterval(svviewRefreshTimer);
+      svviewRefreshTimer = null;
       await svviewCaptureStart();
       await svviewPoll();
-      svviewRefreshTimer = setInterval(svviewPoll, (svviewConfigCache.interval || 2) * 1000);
+      const shown = document.getElementById('panel-svview').classList.contains('active');
+      if (!shown || svviewRefreshTimer) return;  // the tab changed meanwhile
+      svviewRefreshTimer = setInterval(svviewTick, (svviewConfigCache.interval || 2) * 1000);
     }
 
     function glTargetKey(t) {
@@ -4050,7 +4067,7 @@ SPDX-License-Identifier: Apache-2.0
         try {
           const err = await r.json();
           msg = err.error || msg;
-        } catch (_) { /* binaire */ }
+        } catch (_) { /* binary */ }
         throw new Error(msg);
       }
       glDownloadBlob(await r.arrayBuffer(), `${dumpId}.pcap`, 'application/vnd.tcpdump.pcap');
@@ -4694,7 +4711,8 @@ SPDX-License-Identifier: Apache-2.0
     }
 
     async function glPostProblemConfig() {
-      const threshold_ms = Number(document.getElementById('gl-problem-threshold')?.value) || 40;
+      const typed = parseFloat(document.getElementById('gl-problem-threshold')?.value);
+      const threshold_ms = Number.isFinite(typed) ? typed : 40;
       await glFetchJson('/analysis/problems', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -4998,7 +5016,8 @@ SPDX-License-Identifier: Apache-2.0
       const seq = ++glPollSeq;
       try {
         const data = await glFetchJson('/status');
-        if (seq !== glPollSeq) return;
+        if (seq < glPollShown) return;  // a later request was answered first
+        glPollShown = seq;
         glRenderStatus(data);
         const needPoll = (data.scan && data.scan.running) || (data.analysis && data.analysis.running);
         if (!glTabActive && !needPoll && glRefreshTimer) {
@@ -5006,7 +5025,8 @@ SPDX-License-Identifier: Apache-2.0
           glRefreshTimer = null;
         }
       } catch (e) {
-        if (seq !== glPollSeq) return;
+        if (seq < glPollShown) return;
+        glPollShown = seq;
         const unconf = document.getElementById('gl-unconfigured');
         const root = document.getElementById('gl-root');
         if (e.message === 'unconfigured') {
@@ -5025,11 +5045,13 @@ SPDX-License-Identifier: Apache-2.0
       }
     }
 
+    const glTick = noOverlap(glPoll);
+
     async function glLoad() {
       if (glRefreshTimer) clearInterval(glRefreshTimer);
+      glRefreshTimer = setInterval(glTick, 2000);
       glRenderTargets();
       await glPoll();
-      glRefreshTimer = setInterval(glPoll, 2000);
     }
 
     document.getElementById('gl-discovery-toggle')?.addEventListener('click', () => {
@@ -5155,7 +5177,7 @@ SPDX-License-Identifier: Apache-2.0
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ duration_s: dur }),
         });
-        if (!glRefreshTimer) glRefreshTimer = setInterval(glPoll, 2000);
+        if (!glRefreshTimer) glRefreshTimer = setInterval(glTick, 2000);
         await glPoll();
       } catch (e) {
         alert(e.message);
@@ -5232,7 +5254,7 @@ SPDX-License-Identifier: Apache-2.0
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ targets: glTargets, event_filter }),
         });
-        if (!glRefreshTimer) glRefreshTimer = setInterval(glPoll, 2000);
+        if (!glRefreshTimer) glRefreshTimer = setInterval(glTick, 2000);
         await glPoll();
       } catch (e) {
         alert(e.message);

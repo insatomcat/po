@@ -18,14 +18,12 @@ Routes:
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-import os
 import signal
 import socket
 import sys
 import threading
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler
 from http import HTTPStatus
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -37,6 +35,7 @@ sys.path.insert(0, str(ROOT / "goose"))
 sys.path.insert(0, str(ROOT / "svgenerator"))
 
 # Imports once the path is set
+import http_json
 import po_logging
 from mms.mms_service import SubscriptionManager
 from mms.mms_api import handle_mms, serve_logs_sse
@@ -57,296 +56,61 @@ from stress.stress_api import handle_stress  # noqa: E402
 from stress.stress_service import get_stress_manager  # noqa: E402
 
 
-def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: object) -> None:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
-    handler.send_response(status)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    if body:
-        handler.wfile.write(body)
-
-
-def _send_text(handler: BaseHTTPRequestHandler, status: int, text: str, content_type: str) -> None:
-    body = (text or "").encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    if body:
-        handler.wfile.write(body)
-
-
-def _send_bytes(handler: BaseHTTPRequestHandler, status: int, body: bytes, content_type: str) -> None:
-    handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    if body:
-        handler.wfile.write(body)
-
-
-def _handle_gooselistener_response(handler: BaseHTTPRequestHandler, result: object) -> None:
-    if (
-        isinstance(result, tuple)
-        and len(result) == 3
-        and isinstance(result[0], int)
-        and isinstance(result[2], str)
-    ):
-        status, body, content_type = result
-        if isinstance(body, bytes):
-            if status == HTTPStatus.OK:
-                _send_bytes(handler, status, body, content_type)
-            else:
-                _send_json(handler, status, {"error": "binary payload error"})
-            return
-        if isinstance(body, str):
-            if status == HTTPStatus.OK:
-                _send_text(handler, status, body, content_type)
-            else:
-                _send_json(handler, status, {"error": body})
-            return
-    status, payload = result  # type: ignore[misc]
-    _send_json(handler, status, payload)
-
-
 class UnifiedHandler(BaseHTTPRequestHandler):
     manager: SubscriptionManager
     goose_service: GooseService
     svview_port: int | None = None
 
-    def _proxy_to_svview(self, method: str, path: str, body: bytes | None) -> bool:
-        """Proxy to the SV Listener Flask app; True when the request was handled."""
-        if not path.startswith("/api/svview"):
-            return False
-        port = getattr(UnifiedHandler, "svview_port", None)
-        if port is None:
-            _send_json(self, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "SV Listener not configured (--svview-interface)"})
-            return True
-        backend_path = path[len("/api/svview"):] or "/"
-        url = f"http://127.0.0.1:{port}{backend_path}"
-        if "?" in self.path:
-            url = f"http://127.0.0.1:{port}{backend_path}?" + self.path.split("?", 1)[1]
-        try:
-            req = Request(url, data=body, method=method)
-            for h in ("Content-Type", "Accept"):
-                v = self.headers.get(h)
-                if v:
-                    req.add_header(h, v)
-            with urlopen(req, timeout=10) as resp:
-                self.send_response(resp.status)
-                for k, v in resp.headers.items():
-                    if k.lower() not in ("transfer-encoding", "connection"):
-                        self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(resp.read())
-        except HTTPError as e:
-            self.send_response(e.code)
-            self.end_headers()
-            self.wfile.write(e.read() if e.fp else b"")
-        except (URLError, OSError) as e:
-            self.send_error(HTTPStatus.BAD_GATEWAY, str(e))
-        return True
-
-    def do_GET(self) -> None:
+    def _handle(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path.startswith("/api/svview") and self._proxy_to_svview("GET", path, None):
-            return
+        if self.command == "GET" and path in ("/", "/index.html", "/ui"):
+            http_json.send_file(self, ROOT / "unified_ui.html", "text/html; charset=utf-8")
+        elif self.command == "GET" and path == "/api/mms/logs":
+            serve_logs_sse(self)
+        else:
+            http_json.serve(self, lambda body: self._route(path, body))
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
+
+    def _route(self, path: str, body: bytes | None) -> tuple:
+        """The module of ``/api/<module>/...`` answers for what follows its name."""
         if path == "/healthz":
-            _send_json(self, HTTPStatus.OK, {"status": "ok"})
-            return
-        if path == "/" or path == "/index.html" or path == "/ui":
-            self._serve_unified_ui()
-            return
-        if path.startswith("/api/mms/"):
-            sub = path[len("/api/mms"):].split("?")[0] or "/"
-            if sub == "/logs":
-                serve_logs_sse(self)
-                return
-            status, body = handle_mms(
-                self.manager, sub, "GET", None
-            )
-            _send_json(self, status, body)
-            return
-        if path.startswith("/api/goose/"):
-            sub = path[len("/api/goose"):] or "/"
-            status, result = goose_handle_api(
-                self.goose_service, sub, "GET", None
-            )
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            if status != 204:
-                self.wfile.write(
-                    json.dumps(result, ensure_ascii=False).encode("utf-8")
-                )
-            return
-        if path.startswith("/api/gooselistener/"):
-            sub = path[len("/api/gooselistener"):] or "/"
-            result = handle_goose_listener(sub, "GET", None)
-            _handle_gooselistener_response(self, result)
-            return
-        if path.startswith("/api/stress/"):
-            sub = path[len("/api/stress"):] or "/"
-            status, result = handle_stress(sub, "GET", None)
-            _send_json(self, status, result)
-            return
-        if path.startswith("/api/sv/"):
-            sub = path[len("/api/sv"):] or "/"
-            status, result = handle_sv(sub, "GET", None)
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps(result, ensure_ascii=False).encode("utf-8")
-            )
-            return
-        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            return HTTPStatus.OK, {"status": "ok"}
+        method = self.command
+        _, query = (self.path.split("?", 1) + [""])[:2]
+        module, _, rest = path.removeprefix("/api/").partition("/")
+        if path.startswith("/api/"):
+            sub = f"/{rest}"
+            if module == "mms":
+                return handle_mms(self.manager, sub, method, body)
+            if module == "goose":
+                return goose_handle_api(self.goose_service, sub, method, body)
+            if module == "gooselistener":
+                return handle_goose_listener(sub, method, body)
+            if module == "sv":
+                return handle_sv(sub, method, body)
+            if module == "svview":
+                return self._proxy_to_svview(sub, query, method, body)
+            if module == "stress":
+                return handle_stress(sub, method, body, query)
+        return HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"}
 
-    def do_POST(self) -> None:
-        path = self.path.split("?", 1)[0]
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        body = self.rfile.read(length) if length else None
-        if path.startswith("/api/svview") and self._proxy_to_svview("POST", path, body):
-            return
-        if path.startswith("/api/mms/"):
-            sub = path[len("/api/mms"):] or "/"
-            status, resp = handle_mms(self.manager, sub, "POST", body)
-            _send_json(self, status, resp)
-            return
-        if path.startswith("/api/goose/"):
-            sub = path[len("/api/goose"):] or "/"
-            status, result = goose_handle_api(
-                self.goose_service, sub, "POST", body
-            )
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            if status != 204:
-                self.wfile.write(
-                    json.dumps(result, ensure_ascii=False).encode("utf-8")
-                )
-            return
-        if path.startswith("/api/gooselistener/"):
-            sub = path[len("/api/gooselistener"):] or "/"
-            status, result = handle_goose_listener(sub, "POST", body)
-            _send_json(self, status, result)
-            return
-        if path.startswith("/api/stress/"):
-            sub = path[len("/api/stress"):] or "/"
-            status, result = handle_stress(sub, "POST", body)
-            _send_json(self, status, result)
-            return
-        if path.startswith("/api/sv/"):
-            sub = path[len("/api/sv"):] or "/"
-            status, result = handle_sv(sub, "POST", body)
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps(result, ensure_ascii=False).encode("utf-8")
-            )
-            return
-        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-
-    def do_PUT(self) -> None:
-        path = self.path.split("?", 1)[0]
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        body = self.rfile.read(length) if length else None
-
-        if path.startswith("/api/mms/"):
-            sub = path[len("/api/mms"):] or "/"
-            status, resp = handle_mms(self.manager, sub, "PUT", body)
-            _send_json(self, status, resp)
-            return
-        if path.startswith("/api/sv/"):
-            sub = path[len("/api/sv"):] or "/"
-            status, result = handle_sv(sub, "PUT", body)
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps(result, ensure_ascii=False).encode("utf-8")
-            )
-            return
-        if path.startswith("/api/stress/"):
-            sub = path[len("/api/stress"):] or "/"
-            status, result = handle_stress(sub, "PUT", body)
-            _send_json(self, status, result)
-            return
-        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-
-    def do_PATCH(self) -> None:
-        path = self.path.split("?", 1)[0]
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        body = self.rfile.read(length) if length else None
-
-        if path.startswith("/api/goose/"):
-            sub = path[len("/api/goose"):] or "/"
-            status, result = goose_handle_api(
-                self.goose_service, sub, "PATCH", body
-            )
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            if status != 204:
-                self.wfile.write(
-                    json.dumps(result, ensure_ascii=False).encode("utf-8")
-                )
-            return
-        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-
-    def do_DELETE(self) -> None:
-        path = self.path.split("?", 1)[0]
-
-        if path.startswith("/api/mms/"):
-            sub = path[len("/api/mms"):] or "/"
-            status, resp = handle_mms(self.manager, sub, "DELETE", None)
-            if status == HTTPStatus.NO_CONTENT:
-                self.send_response(HTTPStatus.NO_CONTENT)
-                self.end_headers()
-            else:
-                _send_json(self, status, resp)
-            return
-        if path.startswith("/api/goose/"):
-            sub = path[len("/api/goose"):] or "/"
-            status, result = goose_handle_api(
-                self.goose_service, sub, "DELETE", None
-            )
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            if status != 204:
-                self.wfile.write(
-                    json.dumps(result, ensure_ascii=False).encode("utf-8")
-                )
-            return
-        if path.startswith("/api/sv/"):
-            sub = path[len("/api/sv"):] or "/"
-            status, result = handle_sv(sub, "DELETE", None)
-            body = json.dumps(result, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-
-    def _serve_unified_ui(self) -> None:
-        html = getattr(UnifiedHandler, "_ui_html_cache", None)
-        if html is None:
-            ui_path = ROOT / "unified_ui.html"
-            try:
-                html = ui_path.read_text(encoding="utf-8")
-                UnifiedHandler._ui_html_cache = html
-            except OSError:
-                html = "<h1>unified_ui.html not found</h1>"
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(html.encode("utf-8"))))
-        self.end_headers()
-        self.wfile.write(html.encode("utf-8"))
+    def _proxy_to_svview(self, path: str, query: str, method: str, body: bytes | None) -> tuple:
+        """The answer of the SV Listener Flask app."""
+        if self.svview_port is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "SV Listener not configured (--svview-interface)"}
+        req = Request(f"http://127.0.0.1:{self.svview_port}{path}{'?' + query if query else ''}", data=body, method=method)
+        for name in ("Content-Type", "Accept"):
+            value = self.headers.get(name)
+            if value:
+                req.add_header(name, value)
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read(), resp.headers.get("Content-Type", http_json.JSON_TYPE)
+        except HTTPError as exc:
+            return exc.code, exc.read(), exc.headers.get("Content-Type", http_json.JSON_TYPE)
+        except (URLError, OSError) as exc:
+            return HTTPStatus.BAD_GATEWAY, {"error": f"SV Listener: {exc}"}
 
     def log_message(self, format: str, *args: object) -> None:
         # One line per request (the UI polls every second): shown at DEBUG only.
@@ -440,8 +204,9 @@ def main() -> int:
     restore_goose_listener_analysis()
 
     server_address = (args.listen_host, args.listen_port)
-    httpd = ThreadingHTTPServer(server_address, UnifiedHandler)
+    httpd = http_json.Server(server_address, UnifiedHandler)
     log.info(f"PO service on http://{args.listen_host}:{args.listen_port} (MMS, GOOSE, SV, Stress)")
+
     def _on_sigterm(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt  # systemd stop: same clean shutdown as Ctrl-C
 
@@ -451,6 +216,7 @@ def main() -> int:
     except KeyboardInterrupt:
         log.info("Stopping.")
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not cut the release of the RCBs
         manager.stop_all()  # disable and release the RCBs so the next start finds them free
         goose.stop()
         get_stress_manager().shutdown()

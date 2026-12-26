@@ -1,17 +1,27 @@
 # Copyright 2026 Florent Carli
 # SPDX-License-Identifier: Apache-2.0
 
-"""The HTTP layer the services share."""
+"""The HTTP layer the services share, and the unified service from its command line."""
 
 from __future__ import annotations
 
 import http.client
 import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 
 import pytest
+from conftest import ROOT
 
 import http_json
 
@@ -98,3 +108,89 @@ def test_another_site_cannot_change_anything(server: int, headers: dict[str, str
     for method in ("POST", "DELETE"):
         assert (_request(server, method, "/", headers=headers)[0] < 300) == accepted
     assert _request(server, "GET", "/", headers=headers)[0] == 200
+
+
+# --- po_service.py --------------------------------------------------------------
+
+
+@pytest.fixture
+def po(tmp_path: Path) -> Iterator[tuple[int, subprocess.Popen[str]]]:
+    """The service on a copy of the repository, so that its state files stay out of it."""
+    pytest.importorskip("fastapi")
+    copy = tmp_path / "po"
+    ignored = shutil.ignore_patterns(".git", ".venv", "venv", "tests", "__pycache__", "*.json", "pids", "dumps")
+    shutil.copytree(ROOT, copy, ignore=ignored)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    process = subprocess.Popen(
+        [sys.executable, "po_service.py", "--listen-host", "127.0.0.1", "--listen-port", str(port)],
+        cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while True:
+            assert process.poll() is None and time.monotonic() < deadline, process.communicate(timeout=5)[0]
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        yield port, process
+    finally:
+        process.kill()
+        process.communicate()
+
+
+def test_the_unified_service(po: tuple[int, subprocess.Popen[str]]) -> None:
+    port, process = po
+    assert json.loads(_request(port, "GET", "/healthz")[2]) == {"status": "ok"}
+    status, headers, page = _request(port, "GET", "/")
+    assert status == 200 and headers["Content-Type"].startswith("text/html") and b"</html>" in page
+    for path in ("mms/subscriptions", "mms/recents", "mms/commands", "goose/streams", "goose/recent", "sv/flows",
+                 "sv/flows/recents", "stress/status", "stress/hosts"):
+        status, headers, body = _request(port, "GET", f"/api/{path}")
+        assert status == 200 and headers["Content-Type"].startswith("application/json"), path
+        json.loads(body)
+    assert _request(port, "GET", "/api/svview/data")[0] == 503  # no --svview-interface
+    assert _request(port, "GET", "/api/gooselistener/status")[0] == 503
+    assert _request(port, "GET", "/api/none")[0] == 404
+    for path in ("mms/subscriptions", "mms/commands", "goose/streams", "sv/flows", "stress/connect"):
+        assert _request(port, "POST", f"/api/{path}", b"{")[0] in (400, 422), path
+    foreign = {"Origin": "http://evil.example"}
+    assert _request(port, "DELETE", "/api/sv/flows", headers=foreign)[0] == 403
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    connection.request("GET", "/api/mms/logs")  # stays open: the stop must not wait for it
+    events = connection.getresponse()
+    assert re.fullmatch(rb"id: \w+-\d+\n", events.readline())
+    process.send_signal(signal.SIGTERM)
+    output = process.communicate(timeout=15)[0]
+    connection.close()
+    assert process.returncode == 0 and "Traceback" not in output, output
+
+
+def test_the_log_resumes_after_the_last_event(po: tuple[int, subprocess.Popen[str]]) -> None:
+    port, _ = po
+
+    def first_events(last: str | None, count: int) -> list[tuple[str, str]]:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection.request("GET", "/api/mms/logs", headers={"Last-Event-ID": last} if last else {})
+        response = connection.getresponse()
+        events: list[tuple[str, str]] = []
+        while len(events) < count:
+            line = response.readline().decode()
+            if line.startswith("id: "):
+                events.append((line[4:].strip(), response.readline().decode()[6:].strip()))
+        connection.close()
+        return events
+
+    (first, line), = first_events(None, 1)
+    assert line
+    _request(port, "POST", "/api/mms/subscriptions", json.dumps(
+        {"id": "s", "ied_host": "127.0.0.1", "ied_port": 1, "domain": "D"}).encode())
+    (after, _), = first_events(first, 1)
+    boot, seq = first.split("-")
+    assert after == f"{boot}-{int(seq) + 1}"
+    assert first_events("other-99999", 1)[0][0] == first  # another run of the service: from the start
