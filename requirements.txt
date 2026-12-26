@@ -1,5 +1,14 @@
 # Copyright 2026 Florent Carli
 # SPDX-License-Identifier: Apache-2.0
 
+# What po_service.py needs, tabs and generators included.
+
 # The IEC 61850 library PO is built on: the latest, from this version on.
 open61850[rt]>=0.9.33
+
+# SV Generator: its models, and uvicorn for svgenerator/sv_service.py on its own
+fastapi>=0.110
+pydantic>=2.0
+uvicorn
+# SV Listener
+flask>=3.0.0

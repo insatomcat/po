@@ -25,10 +25,12 @@ The listener reads `fault_cycle_s`, `fault_smpcnt` and `fault_offset_s` of that 
 
 ```
 phase     = offset_s + smpCnt / 4800
-t_ref     = the multiple of the cycle closest to ts_rx, shifted by phase
+t_ref     = the last fault start before ts_rx (multiples of the cycle, shifted by phase)
 raw Δ     = (ts_rx - t_ref) × 1000   (ms)
 net Δ     = raw Δ - delay_ms
 ```
+
+A trip can be as late as the cycle allows and still show its real delay. One received up to 100 ms (at most a tenth of the cycle) before a fault start belongs to that fault, with a negative Δ: clocks that differ a little do not turn it into a delay of a whole cycle.
 
 `smpCnt 0` is on the second boundary on the generator side. Without an SV link, Δ falls back to the second (`floor(ts_rx)`) and missing trips are not detected. `delay_ms` is set per analysed stream (protection time delay to subtract).
 
@@ -37,7 +39,7 @@ Typical values:
 | Event | Fraction of the second | Net Δ (~) |
 |-------|------------------------|-----------|
 | Trip (sqNum=0) | `.023` | ~24 ms |
-| Reset | `.136` | ~136 ms (expected, not a trip anomaly) |
+| Reset | `.136` | time since the fault start: ~136 ms when the relay resets at once, more when the trip lasts; raises no alert |
 | Retransmission sqNum=4 alone | `.131` | ~131 ms: sqNum ≠ 0, frames were lost by the capture |
 
 ## Trip detection
@@ -70,7 +72,7 @@ goose_listener/
 └── analysis_state.json         # (generated) mappings, analysis restarted after a service restart
 ```
 
-GOOSE frames come from the shared capture (`processbus_capture.py`) through `goose61850.transport.GooseSubscriber`, as raw bytes in a queue decoded by a worker thread. During an analysis, the last 4 seconds of GOOSE traffic stay in memory; each new problem writes a PCAP-NG file to `goose_listener/dumps/`.
+GOOSE frames come from the shared capture (`processbus_capture.py`) through `goose61850.transport.GooseSubscriber`, as raw bytes in a queue decoded by a worker thread. During an analysis, the last 4 seconds of GOOSE traffic stay in memory; the problems found together write one PCAP-NG file to `goose_listener/dumps/`. The last 80 files are kept, those of earlier runs of the service included.
 
 | Manager mode | Behaviour |
 |--------------|-----------|
@@ -92,8 +94,8 @@ sudo python3 po_service.py --svview-interface eth1
 
 - **Scan**: listens to every GOOSE for a while (5 s by default) and lists the streams; filter by gocbRef, goID or APPID; add the selection to the analysis.
 - **Analysis**: targets `(gocbRef, goID, svID, delay_ms)`, svID found through `DEPn` or chosen by hand; display filter **trips only** or **all events**; start / stop.
-- **Problems**: threshold Δ (ms, default 40; alert when the net Δ exceeds it). Kinds: `delay_exceeded` (sqNum column: 0 is fine, anything else means an incomplete capture) and `missing` (a gap in the trip cycle, with the GOOSE received between the two trips). The last 50 are shown; the session list is kept independently of the 10,000-event buffer. **Download (.txt)** exports all of them, **Clear** empties the list and its PCAPs (histogram and events stay), **Simulate a delay** injects a fake trip above the threshold on a random analysed stream, without sending anything on the bus.
-- **Histogram and last events**: the API returns the raw Δ per stream (`histogram_series`); the browser bins them by 1 ms. The last 50 events are shown; **Download (.txt)** exports the up to 10,000 in memory.
+- **Problems**: threshold Δ (ms, default 40; alert when the net Δ exceeds it). Kinds: `delay_exceeded` (sqNum column: 0 is fine, anything else means an incomplete capture) `missing` (a fault without a trip, with the GOOSE received meanwhile; its time is the start of that fault) and `capture_unreliable`. Trips that stop coming, or never came since the start, are looked for every 5 s, with or without a browser open. The last 50 are shown; the session list is kept independently of the 10,000-event buffer. **Download (.txt)** exports all of them, **Clear** empties the list and deletes its PCAPs (histogram, events and the PCAPs of earlier runs stay), **Simulate a delay** injects a fake trip above the threshold on a random analysed stream, without sending anything on the bus.
+- **Histogram and last events**: the API returns counters per stream and per Δ bin (`histogram`), over the whole session. The last 50 events are shown; **Download (.txt)** exports the up to 10,000 in memory.
 
 ### Capture health (`GET /status`)
 
@@ -112,7 +114,7 @@ sudo python3 po_service.py --svview-interface eth1
 ```
 
 - `queue_size` > 100: processing lags behind (measurement not reliable).
-- `drops_since_analysis_start` > 0: GOOSE frames lost (Python queue full).
+- `drops_since_analysis_start` > 0: GOOSE frames lost (Python queue full). Losses in the queue of the shared capture show in `invalid_reason`.
 - `kernel_drop_delta` > 0: frames the capture socket could not take.
 - `nic_delta_since_analysis_start.rx_missed_errors` > 0: losses in the NIC or kernel, before the socket.
 - `reliable: false`: a `capture_unreliable` problem; the Δ values cannot be trusted.
@@ -125,7 +127,8 @@ Each event also carries `processing_lag_ms` (processing time minus kernel receiv
 | Structure | Size | Kept |
 |-----------|------|------|
 | `_events` | 10,000 events (`deque`) | RAM; oldest dropped |
-| `_problems_ram` | session list, unbounded | RAM, filled on detection |
+| `_problems_ram` | last 5,000 problems (`problem_count` counts them all) | RAM, filled on detection |
+| `dumps/` | last 80 PCAPs, all runs together | disk |
 | `_hist_*_buckets` | counters per Δ bin | whole session |
 | `analysis_state.json` | targets (with svID), filter, threshold | disk |
 
@@ -143,13 +146,15 @@ Each event also carries `processing_lag_ms` (processing time minus kernel receiv
 | POST | `/analysis/targets` | Save the mappings without starting |
 | POST | `/analysis/stop` | Stop |
 | POST | `/analysis/reset` | Clear events, histogram and problems (the analysis goes on) |
-| POST | `/analysis/problems/clear` | Clear only the problems and their PCAPs |
+| POST | `/analysis/problems/clear` | Clear only the problems and their PCAPs (this session's) |
 | GET | `/analysis` | Events, histogram, problems |
 | POST | `/analysis/filter` | `{"event_filter": "trips_only" \| "all"}` |
 | POST | `/analysis/problems` | `{"threshold_ms": 40}` |
 | POST | `/analysis/demo-delay` | Inject a demo `delay_exceeded` (nothing sent on the bus) |
 | GET | `/analysis/events/export`, `/analysis/problems/export` | Text exports |
 | GET | `/analysis/dumps`, `/analysis/dumps/{id}/pcap` | Automatic PCAPs |
+
+A body that is not a JSON object, or a value of the wrong type, gives a 400 with the reason in `error`.
 
 The older filter names `declenchements_only` and `defauts_only` are still accepted.
 

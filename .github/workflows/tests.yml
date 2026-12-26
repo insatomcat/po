@@ -18,5 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install pytest -r requirements.txt
+      - run: python -m pip install pytest httpx -r requirements.txt
       - run: python -m pytest
+      # The capture opens raw sockets on lo: root only
+      - run: sudo "$(which python)" -m pytest -p no:cacheprovider tests/test_processbus_capture.py

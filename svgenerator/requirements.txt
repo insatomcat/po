@@ -1,6 +1,5 @@
-fastapi
-uvicorn
-pydantic
-requests
+# Copyright 2026 Florent Carli
+# SPDX-License-Identifier: Apache-2.0
 
-flask>=3.0.0
+# The SV Generator on its own needs what the unified service does.
+-r ../requirements.txt

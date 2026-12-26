@@ -31,7 +31,7 @@ On its own, from the repository root:
 sudo SVVIEW_INTERFACE=eth1 SVVIEW_PORT=7052 python3 svlistener_view/sv_listener_view.py
 ```
 
-Optional settings: `SVVIEW_WINDOW` (statistics window, s, default 10), `SVVIEW_SCALE`, `SVVIEW_ASPECT`. `svgenerator/svlistener_view.service.example` is a systemd unit for this standalone mode (uvicorn on port 7052).
+Optional settings: `SVVIEW_WINDOW` (statistics window, 1 to 3600 s, default 10), `SVVIEW_SVID`. `svgenerator/svlistener_view.service.example` is a systemd unit for this standalone mode.
 
 The capture starts with `POST /api/capture/start` (the UI does it) and stops with `POST /api/capture/stop`; `POST /api/svid` selects a stream; `GET /api/data` returns the display data and the counters.
 

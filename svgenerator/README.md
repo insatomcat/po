@@ -18,11 +18,16 @@ Rate, ASDU count and data set are compile-time constants of `rt_sender.c`; quali
 ## Installation
 
 ```bash
-pip install -r svgenerator/requirements.txt
+pip install -r requirements.txt
+```
+
+That includes `open61850-sv`. Only `PO_SV_SENDER=rt_sender` needs the C sender, in `svgenerator/` or on the PATH:
+
+```bash
 gcc -O2 -o svgenerator/rt_sender svgenerator/rt_sender.c -lrt -lm
 ```
 
-`rt_sender` goes in `svgenerator/` or on the PATH. Flows are started with `seapath-alloc` real-time CPU allocation when it is available, `taskset` / `chrt` otherwise. They survive a restart of the service (their PIDs are kept in `svgenerator/pids/`).
+ Flows are started with `seapath-alloc` real-time CPU allocation when it is available, `taskset` / `chrt` otherwise. They survive a restart of the service: `svgenerator/pids/` keeps their PID with the start time of the process, so that another process which got the same number is left alone. Their output goes to a `.log` file next to it (1 MB at most).
 
 ## Running it
 
@@ -35,9 +40,11 @@ cd svgenerator && uvicorn sv_service:app --host 0.0.0.0 --port 7051
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET/POST | `/flows` | List (with state), create |
-| GET/PUT/DELETE | `/flows/{name}` | Read, change (restarts the process), delete |
+| GET/PUT/DELETE | `/flows/{name}` | Read (`running`, `last_error`), replace (restarts the process), delete |
 | DELETE | `/flows` | Delete every flow |
 | GET | `/flows/recents` | Recently deleted flows |
+
+Errors have their reason in `detail`: 422 for an invalid field, 404 for an unknown flow, 409 when a running flow has that name (POST on a stopped one starts it again), 500 when the sender does not start or dies at once (unknown interface, missing privileges...), with its last message. A PUT that fails that way starts the previous configuration again.
 
 Flows are saved in `svgenerator/flows.json`, the recent ones in `svgenerator/recents.json`.
 
@@ -53,7 +60,7 @@ python3 svgenerator/svctl.py delete flow1
 python3 svgenerator/svctl.py clear
 ```
 
-`--base-url` defaults to the unified service (`http://127.0.0.1:7050`); use port 7051 for the standalone one. `--appid` and `--conf-rev` are required. Other options: `--smp-synch`, `--vlan-id`, `--vlan-priority`, `--freq`, `--i-peak`, `--v-peak`, `--phase`, `--fault`, `--fault-i-peak`, `--fault-v-peak`, `--fault-phase`, `--fault-cycle`, `--fault-smpcnt`, `--fault-offset`, and the real-time ones (`--rt-priority`, `--rt-cpu`, `--rt-isolation`, `--rt-scheduler`).
+`--base-url` defaults to the unified service (`http://127.0.0.1:7050`); port 7051 means the standalone one, `--standalone` says so for any other port. `--appid` and `--conf-rev` are required. Other options: `--smp-synch`, `--vlan-id`, `--vlan-priority`, `--freq`, `--i-peak`, `--v-peak`, `--phase`, `--fault`, `--fault-i-peak`, `--fault-v-peak`, `--fault-phase`, `--fault-cycle`, `--fault-smpcnt`, `--fault-offset`, and the real-time ones (`--rt-priority`, `--rt-cpu`, `--rt-isolation`, `--rt-scheduler`).
 
 The fault cycle is aligned on the UNIX epoch: two flows with the same `fault_cycle_s` and `fault_offset_s=0` start their fault in the same second. `fault_smpcnt` moves the first fault sample within that second, `fault_offset_s` moves it by whole seconds within the cycle. The fault lasts half the period. Saved configurations from before this format (where `fault_cycle_s` was a half period) are converted when read.
 

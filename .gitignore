@@ -44,3 +44,9 @@ svgenerator/recents.json
 svgenerator/pids/
 stress/hosts.json
 goose_listener/analysis_state.json
+# What state_file.py keeps of a file it cannot read, and its temporary files
+*.json.unreadable
+.*.json.*.tmp
+
+# PCAP dumps of the GOOSE Listener, with their descriptions
+goose_listener/dumps/

@@ -17,7 +17,7 @@ open61850-mms 192.0.2.10 domains      # the library's command line, handy agains
 | **MMS** | Report subscriptions (blocks found on the IED or in its SCL file), VictoriaMetrics push, controls | [mms/](mms/README.md) |
 | **GOOSE** | GOOSE publication (streams, state changes, retransmission) and reception | [goose/](goose/README.md) |
 | **GOOSE Listener** | Trip delay measurement against the linked SV stream, problem detection, PCAP dumps | [goose_listener/](goose_listener/README.md) |
-| **SV Generator** | SV streams from a real-time C sender (4800 samples/s) | [svgenerator/](svgenerator/README.md) |
+| **SV Generator** | SV streams (4800 samples/s) from a real-time sender, `open61850-sv` by default | [svgenerator/](svgenerator/README.md) |
 | **SV Listener View** | SV reception and U/I phasor display | [svlistener_view/](svlistener_view/README.md) |
 | **Stress** | `stress-ng` load on host cores over SSH, CPU topology | [stress/](stress/README.md) |
 
@@ -26,11 +26,9 @@ GOOSE and SV reception share one capture per interface (`processbus_capture.py`)
 ## Requirements
 
 - **Python 3.10+**
-- `open61850` (`pip install -r requirements.txt`), standard library only
-- Capture (GOOSE Listener, SV Listener View): **Linux**, root or `CAP_NET_RAW`
-- GOOSE publication: **scapy**
-- SV Generator: FastAPI and friends, see [svgenerator/requirements.txt](svgenerator/requirements.txt), and a C compiler for `rt_sender`
-- SV Listener View: Flask
+- `pip install -r requirements.txt`: `open61850` with its real-time SV sender, FastAPI models for the SV Generator, Flask for the SV Listener View
+- Everything that sends or captures frames (GOOSE, SV): **Linux**, root or `CAP_NET_RAW`
+- A C compiler only for `rt_sender`, the former SV sender
 
 ## Quick start
 
@@ -50,6 +48,12 @@ Options:
 
 `po-service.service` is a systemd unit for the service; site settings (`SVVIEW_INTERFACE`, `PO_VICTORIAMETRICS_URL`) go in a drop-in (`systemctl edit po-service`).
 
+### Network exposure
+
+**The API has no authentication, and the service listens on every address by default** (`--listen-host 0.0.0.0`). Whoever reaches the port can operate equipment through the MMS commands, publish GOOSE and SV, and start commands on the nodes of the Stress tab. Keep it on a trusted network, or use `--listen-host 127.0.0.1` with an SSH tunnel or a reverse proxy that authenticates.
+
+Requests that change something are refused (403) when a browser sends them for a page of another site. Behind a reverse proxy, forward `Host` or set `X-Forwarded-Host`, otherwise the web UI itself is taken for another site.
+
 ### Main endpoints
 
 | Path | Description |
@@ -63,6 +67,8 @@ Options:
 | `/api/gooselistener/*` | GOOSE Listener: scan, analysis, events, problems (with `--svview-interface`) |
 | `/api/stress/*` | Node stress test |
 
+Errors are JSON, with the reason in `error` (`detail` under `/api/sv`).
+
 ## Repository layout
 
 ```
@@ -71,14 +77,16 @@ po/
 ├── unified_ui.html        # Web UI
 ├── processbus_capture.py  # Shared GOOSE/SV capture per interface
 ├── po_logging.py          # Logging setup of the services
+├── http_json.py           # JSON over http.server, shared by the services
+├── state_file.py          # Reading and writing of the JSON state files
 ├── iec_data.py            # JSON mapping of MMS values for the HTTP APIs
 ├── mms/                   # MMS subscription service, API, CLI
 ├── goose/                 # GOOSE service and goose61850 package
 ├── goose_listener/        # GOOSE trip delay measurement
-├── svgenerator/           # SV generator (rt_sender.c) and diagnostics
+├── svgenerator/           # SV generator and diagnostics
 ├── svlistener_view/       # SV phasor view
 ├── stress/                # Node stress test
-├── requirements.txt       # open61850, its minimum version
+├── requirements.txt       # What the unified service needs
 ├── tools/                 # pcap_mms.py (MMS PDUs of a capture)
 └── tests/                 # pytest suite
 ```
@@ -88,11 +96,11 @@ Maintainer notes (architecture, what the IED captures taught, known weak points)
 ## Tests
 
 ```bash
-python3 -m pip install pytest
+python3 -m pip install pytest httpx -r requirements.txt
 python3 -m pytest
 ```
 
-The suite needs no network access and no scapy. The capture and `rt_sender` checks run on Linux only.
+The suite needs no network access. The capture (root) and `rt_sender` (gcc) checks run on Linux only.
 
 ## License
 
